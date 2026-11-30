@@ -1,190 +1,278 @@
 import oracledb from "oracledb";
 import { afterEach, describe, expect, test, vi } from "vitest";
+import { ErrorCode } from "../errors.js";
 import {
-  OracleAutonomousDatabaseLoader,
-  type OracleADBLoaderParams,
+  OracleQueryResultLoader,
+  type OracleQueryResultLoaderParams,
 } from "../document_loaders.js";
 
-function makeLoader(
-  overrides: Partial<OracleADBLoaderParams> = {}
-): OracleAutonomousDatabaseLoader {
-  return new OracleAutonomousDatabaseLoader({
-    query: "SELECT * FROM T",
-    user: "test_user",
-    password: "test_password",
-    connectString: "test_db",
-    ...overrides,
-  });
-}
-
-function mockDatabase(rows: Record<string, unknown>[] = []) {
-  const execute = vi.fn().mockResolvedValue({ rows });
+function mockConnection(rows: Record<string, unknown>[] = []) {
+  let index = 0;
+  const resultSet = {
+    getRows: vi.fn(async (count: number) => {
+      const batch = rows.slice(index, index + count);
+      index += batch.length;
+      return batch;
+    }),
+    close: vi.fn().mockResolvedValue(undefined),
+  };
+  const execute = vi.fn().mockResolvedValue({ resultSet });
   const close = vi.fn().mockResolvedValue(undefined);
+  const getStatementInfo = vi.fn().mockResolvedValue({
+    statementType: oracledb.STMT_TYPE_SELECT,
+  });
+
   const connection = {
+    getStatementInfo,
     execute,
     close,
   } as unknown as oracledb.Connection;
-  const getConnection = vi
-    .spyOn(oracledb, "getConnection")
-    .mockImplementation(() => connection);
 
-  return { connection, execute, close, getConnection };
+  return {
+    getStatementInfo,
+    resultSet,
+    connection,
+    execute,
+    close,
+  };
+}
+
+function makeLoader(
+  dbSource: OracleQueryResultLoaderParams["dbSource"],
+  overrides: Partial<OracleQueryResultLoaderParams> = {}
+): OracleQueryResultLoader {
+  return new OracleQueryResultLoader({
+    dbSource,
+    query: "SELECT * FROM T",
+    ...overrides,
+  });
 }
 
 afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe("OracleAutonomousDatabaseLoader", () => {
+describe("OracleQueryResultLoader", () => {
   describe("constructor", () => {
-    test("stores required connection options", () => {
-      const loader = makeLoader({
+    test("stores the provided query", () => {
+      const { connection } = mockConnection();
+
+      const loader = makeLoader(connection, {
         query: "SELECT 1 FROM DUAL",
-        user: "hr",
-        password: "secret",
-        connectString: "adb_high",
       });
 
       expect(loader.query).toBe("SELECT 1 FROM DUAL");
-      expect(loader.user).toBe("hr");
-      expect(loader.password).toBe("secret");
-      expect(loader.connectString).toBe("adb_high");
     });
 
     test("leaves optional settings undefined by default", () => {
-      const loader = makeLoader();
+      const { connection } = mockConnection();
+      const loader = makeLoader(connection);
 
-      expect(loader.schema).toBeUndefined();
-      expect(loader.configDir).toBeUndefined();
-      expect(loader.walletLocation).toBeUndefined();
-      expect(loader.walletPassword).toBeUndefined();
       expect(loader.metadata).toBeUndefined();
-      expect(loader.parameter).toBeUndefined();
+      expect(loader.binds).toBeUndefined();
     });
 
-    test("stores optional settings", () => {
-      const parameter = { id: 42 };
-      const loader = makeLoader({
-        schema: "HR",
-        configDir: "/etc/oracle/config",
-        walletLocation: "/wallet",
-        walletPassword: "wallet-password",
+    test("stores optional metadata and binds", () => {
+      const { connection } = mockConnection();
+      const binds = { id: 42 };
+
+      const loader = makeLoader(connection, {
         metadata: ["ID", "NAME"],
-        parameter,
+        binds,
       });
 
-      expect(loader.schema).toBe("HR");
-      expect(loader.configDir).toBe("/etc/oracle/config");
-      expect(loader.walletLocation).toBe("/wallet");
-      expect(loader.walletPassword).toBe("wallet-password");
       expect(loader.metadata).toEqual(["ID", "NAME"]);
-      expect(loader.parameter).toEqual(parameter);
-    });
-  });
-
-  describe("connection handling", () => {
-    test("forwards optional connection settings and applies the schema", async () => {
-      const loader = makeLoader({
-        schema: "HR",
-        configDir: "/etc/oracle/config",
-        walletLocation: "/wallet",
-        walletPassword: "wallet-password",
-      });
-      const { connection, getConnection } = mockDatabase();
-
-      await loader._fetchRows();
-
-      expect(getConnection).toHaveBeenCalledWith({
-        user: "test_user",
-        password: "test_password",
-        connectString: "test_db",
-        configDir: "/etc/oracle/config",
-        walletLocation: "/wallet",
-        walletPassword: "wallet-password",
-      });
-      expect(connection.currentSchema).toBe("HR");
-    });
-
-    test("omits optional connection settings when incomplete", async () => {
-      const loader = makeLoader({ walletLocation: "/wallet" });
-      const { connection, getConnection } = mockDatabase();
-
-      await loader._fetchRows();
-
-      const connectOptions = getConnection.mock.calls[0][0];
-      expect(connectOptions).not.toHaveProperty("configDir");
-      expect(connectOptions).not.toHaveProperty("walletLocation");
-      expect(connectOptions).not.toHaveProperty("walletPassword");
-      expect(connection).not.toHaveProperty("currentSchema");
-    });
-
-    test("closes the connection after a successful query", async () => {
-      const loader = makeLoader();
-      const { close } = mockDatabase();
-
-      await loader._fetchRows();
-
-      expect(close).toHaveBeenCalledOnce();
+      expect(loader.binds).toBe(binds);
     });
   });
 
   describe("query execution", () => {
-    test("passes named bind parameters to execute", async () => {
-      const loader = makeLoader({
-        query: "SELECT * FROM T WHERE ID = :id",
-        parameter: { id: 1 },
+    test("rejects a DELETE statement before calling execute", async () => {
+      const { connection, execute, getStatementInfo } = mockConnection();
+      getStatementInfo.mockResolvedValue({
+        statementType: oracledb.STMT_TYPE_DELETE,
       });
-      const { execute } = mockDatabase();
+      const loader = makeLoader(connection, { query: "DELETE FROM T" });
 
-      await loader._fetchRows();
+      await expect(loader.load()).rejects.toMatchObject({
+        code: ErrorCode.VALIDATION_INVALID_INPUT,
+        message: "OracleQueryResultLoader only supports SELECT statements.",
+      });
+      expect(getStatementInfo).toHaveBeenCalledWith("DELETE FROM T");
+      expect(execute).not.toHaveBeenCalled();
+    });
+
+    test("passes named binds to execute", async () => {
+      const { connection, execute } = mockConnection();
+
+      const loader = makeLoader(connection, {
+        query: "SELECT * FROM T WHERE ID = :id",
+        binds: { id: 1 },
+      });
+
+      await loader.load();
 
       expect(execute).toHaveBeenCalledWith(
         "SELECT * FROM T WHERE ID = :id",
         { id: 1 },
-        { outFormat: oracledb.OUT_FORMAT_OBJECT }
+        {
+          outFormat: oracledb.OUT_FORMAT_OBJECT,
+          resultSet: true,
+        }
       );
     });
 
-    test("passes positional bind parameters to execute", async () => {
-      const loader = makeLoader({
-        query: "SELECT * FROM T WHERE ID = :1",
-        parameter: [42],
-      });
-      const { execute } = mockDatabase();
+    test("passes positional binds to execute", async () => {
+      const { connection, execute } = mockConnection();
 
-      await loader._fetchRows();
+      const loader = makeLoader(connection, {
+        query: "SELECT * FROM T WHERE ID = :1",
+        binds: [42],
+      });
+
+      await loader.load();
 
       expect(execute).toHaveBeenCalledWith(
         "SELECT * FROM T WHERE ID = :1",
         [42],
-        { outFormat: oracledb.OUT_FORMAT_OBJECT }
+        {
+          outFormat: oracledb.OUT_FORMAT_OBJECT,
+          resultSet: true,
+        }
       );
     });
 
-    test("resolves LOB values with getData", async () => {
-      const loader = makeLoader();
-      const getData = vi.fn().mockResolvedValue("LOB content");
-      mockDatabase([{ ID: 1, TEXT: { getData } }]);
+    test("ignores configured metadata columns absent from the result", async () => {
+      const { connection } = mockConnection([{ ID: 1 }]);
 
-      await expect(loader._fetchRows()).resolves.toEqual([
-        { ID: 1, TEXT: "LOB content" },
-      ]);
-      expect(getData).toHaveBeenCalledOnce();
+      const loader = makeLoader(connection, {
+        metadata: ["DOES_NOT_EXIST"],
+      });
+
+      const [document] = await loader.load();
+
+      expect(document.metadata).toEqual({});
     });
   });
 
   describe("document creation", () => {
-    test("serializes each row and selects the configured metadata", async () => {
-      const loader = makeLoader({ metadata: ["ID", "CATEGORY"] });
-      mockDatabase([{ ID: 7, TEXT: "hello", CATEGORY: "docs", IGNORED: true }]);
+    test("closes the result set after consuming all rows", async () => {
+      const { connection, resultSet } = mockConnection([{ ID: 1 }]);
+      await makeLoader(connection).load();
+      // First call returns the available row.
+      // Second call confirms there are no more rows.
+      expect(resultSet.getRows).toHaveBeenCalledTimes(2);
+      expect(resultSet.close).toHaveBeenCalledOnce();
+    });
+
+    test("closes the result set when reading a LOB fails", async () => {
+      const error = new Error("LOB read failed");
+      const { connection, resultSet } = mockConnection([
+        { TEXT: { getData: vi.fn().mockRejectedValue(error) } },
+      ]);
+      await expect(makeLoader(connection).load()).rejects.toMatchObject({
+        cause: error,
+      });
+      expect(resultSet.close).toHaveBeenCalledOnce();
+    });
+
+    test("preserves both fetch and result set cleanup errors", async () => {
+      const error = new Error("Fetch failed");
+      const closeError = new Error("Close failed");
+      const { connection, resultSet } = mockConnection();
+      resultSet.getRows.mockRejectedValue(error);
+      resultSet.close.mockRejectedValue(closeError);
+      await expect(makeLoader(connection).load()).rejects.toMatchObject({
+        cause: { errors: [error, closeError] },
+      });
+      expect(resultSet.close).toHaveBeenCalledOnce();
+    });
+
+    test("creates one document per row", async () => {
+      const { connection } = mockConnection([{ ID: 1 }, { ID: 2 }, { ID: 3 }]);
+
+      const documents = await makeLoader(connection).load();
+
+      expect(documents).toHaveLength(3);
+    });
+
+    test("returns all rows across multiple batches in order without duplicates", async () => {
+      const rows = Array.from({ length: 205 }, (_, index) => ({
+        ID: index + 1,
+      }));
+      const { connection, resultSet } = mockConnection(rows);
+
+      const documents = await makeLoader(connection).load();
+
+      expect(documents).toHaveLength(205);
+      expect(
+        documents.map((document) => JSON.parse(document.pageContent))
+      ).toEqual(rows);
+      expect(resultSet.getRows).toHaveBeenCalledTimes(4);
+      expect(resultSet.getRows).toHaveBeenCalledWith(100);
+      expect(resultSet.close).toHaveBeenCalledOnce();
+    });
+
+    test("serializes the complete row and selects metadata", async () => {
+      const { connection } = mockConnection([
+        {
+          ID: 7,
+          TEXT: "hello",
+          CATEGORY: "docs",
+          IGNORED: true,
+        },
+      ]);
+
+      const loader = makeLoader(connection, {
+        metadata: ["ID", "CATEGORY"],
+      });
 
       const documents = await loader.load();
 
-      expect(documents).toHaveLength(1);
       expect(documents[0].pageContent).toBe(
         '{"ID":7,"TEXT":"hello","CATEGORY":"docs","IGNORED":true}'
       );
-      expect(documents[0].metadata).toEqual({ ID: 7, CATEGORY: "docs" });
+      expect(documents[0].metadata).toEqual({
+        ID: 7,
+        CATEGORY: "docs",
+      });
+    });
+
+    test("materializes LOB values before serializing the row", async () => {
+      const getData = vi.fn().mockResolvedValue("LOB content");
+      const { connection } = mockConnection([
+        {
+          ID: 1,
+          TEXT: { getData },
+        },
+      ]);
+
+      const loader = makeLoader(connection);
+      const documents = await loader.load();
+
+      expect(getData).toHaveBeenCalledOnce();
+      expect(JSON.parse(documents[0].pageContent)).toEqual({
+        ID: 1,
+        TEXT: "LOB content",
+      });
+    });
+
+    test("returns an empty array when the query returns no rows", async () => {
+      const { connection } = mockConnection();
+
+      await expect(makeLoader(connection).load()).resolves.toEqual([]);
+    });
+
+    test("serializes bigint values as strings", async () => {
+      const { connection } = mockConnection([
+        {
+          ID: 9223372036854775807n,
+        },
+      ]);
+
+      const documents = await makeLoader(connection).load();
+
+      expect(documents[0].pageContent).toBe('{"ID":"9223372036854775807"}');
     });
   });
 });

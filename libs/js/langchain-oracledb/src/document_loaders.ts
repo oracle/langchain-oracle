@@ -8,6 +8,7 @@ import * as htmlparser2 from "htmlparser2";
 import { BaseDocumentLoader } from "@langchain/core/document_loaders/base";
 import { ErrorCode, handleError, throwError } from "./errors.js";
 import type { BindParameters } from "oracledb";
+import { Client, withConnection } from "./utils.js";
 
 function* listDir(dir: string): Generator<string> {
   const files = fs.readdirSync(dir, { withFileTypes: true });
@@ -216,119 +217,131 @@ export class OracleDocLoader extends BaseDocumentLoader {
   }
 }
 
-export interface OracleADBLoaderParams {
+export interface OracleQueryResultLoaderParams {
+  dbSource: Client;
   query: string;
-  user: string;
-  password: string;
-
-  schema?: string;
-  connectString?: string;
-  configDir?: string;
-  walletLocation?: string;
-  walletPassword?: string;
   metadata?: string[];
-  parameter?: BindParameters;
+  binds?: BindParameters;
 }
 
-export class OracleAutonomousDatabaseLoader extends BaseDocumentLoader {
+/**
+ * Loads Oracle Database SELECT query results as LangChain documents,
+ * creating one document per row.
+ * Each row is serialized as JSON into `pageContent`. Columns specified in
+ * `metadata` are also copied into the document metadata and remain included
+ * in `pageContent`.
+ *
+ * @example
+ * ```typescript
+ * // `pool` is an initialized Oracle Database connection pool.
+ * const loader = new OracleQueryResultLoader({
+ *   dbSource: pool,
+ *   query: `SELECT id, title, content
+ *           FROM documents
+ *           WHERE category = :category`,
+ *   binds: { category: "guides" },
+ *   metadata: ["ID", "TITLE"],
+ * });
+ *
+ * const documents = await loader.load();
+ * ```
+ */
+export class OracleQueryResultLoader extends BaseDocumentLoader {
+  readonly dbSource: Client;
   readonly query: string;
-  readonly user: string;
-  readonly password: string;
-
-  readonly schema?: string;
-  readonly connectString?: string;
-  readonly configDir?: string;
-  readonly walletLocation?: string;
-  readonly walletPassword?: string;
   readonly metadata?: string[];
-  readonly parameter?: BindParameters;
+  readonly binds?: BindParameters;
 
-  constructor(options: OracleADBLoaderParams) {
+  constructor(options: OracleQueryResultLoaderParams) {
     super();
 
+    this.dbSource = options.dbSource;
     this.query = options.query;
-    this.user = options.user;
-    this.password = options.password;
-    this.schema = options.schema;
-    this.configDir = options.configDir;
-    this.walletLocation = options.walletLocation;
-    this.walletPassword = options.walletPassword;
     this.metadata = options.metadata;
-    this.parameter = options.parameter;
-    this.connectString = options.connectString;
-  }
-
-  async _fetchRows(): Promise<Record<string, unknown>[]> {
-    let connection: oracledb.Connection | undefined = undefined;
-
-    const connectParams: oracledb.ConnectionAttributes = {
-      user: this.user,
-      password: this.password,
-      connectString: this.connectString,
-    };
-
-    if (this.configDir) {
-      connectParams.configDir = this.configDir;
-    }
-
-    if (this.walletLocation && this.walletPassword) {
-      connectParams.walletLocation = this.walletLocation;
-      connectParams.walletPassword = this.walletPassword;
-    }
-
-    try {
-      connection = await oracledb.getConnection(connectParams);
-      let data: Record<string, unknown>[] = [];
-      if (this.schema) {
-        connection.currentSchema = this.schema;
-      }
-
-      const result = await connection.execute(
-        this.query,
-        this.parameter ?? [],
-        { outFormat: oracledb.OUT_FORMAT_OBJECT }
-      );
-
-      data = (result.rows ?? []) as Record<string, unknown>[];
-
-      for (const row of data) {
-        for (const [column, value] of Object.entries(row)) {
-          if (
-            typeof value === "object" &&
-            value !== null &&
-            "getData" in value &&
-            typeof value.getData === "function"
-          ) {
-            row[column] = await value.getData();
-          }
-        }
-      }
-
-      return data;
-    } catch (error) {
-      return handleError(error);
-    } finally {
-      if (connection) {
-        await connection.close();
-      }
-    }
+    this.binds = options.binds;
   }
 
   async load(): Promise<Document[]> {
-    const data = await this._fetchRows();
-    const metadataColumns = this.metadata ? this.metadata : [];
-    const metadataColumnSet = new Set(metadataColumns);
+    const metadataColumnSet = new Set(this.metadata ?? []);
+    try {
+      return await withConnection(this.dbSource, async (connection) => {
+        const statementInfo = await connection.getStatementInfo(this.query);
 
-    const documents = data.map(
-      (row: Record<string, unknown>) =>
-        new Document({
-          pageContent: JSON.stringify(row),
-          metadata: Object.fromEntries(
-            Object.entries(row).filter(([key]) => metadataColumnSet.has(key))
-          ),
-        })
-    );
+        if (statementInfo.statementType !== oracledb.STMT_TYPE_SELECT) {
+          throwError(
+            ErrorCode.VALIDATION_INVALID_INPUT,
+            "OracleQueryResultLoader only supports SELECT statements."
+          );
+        }
+        const result = await connection.execute<Record<string, unknown>>(
+          this.query,
+          this.binds ?? [],
+          {
+            outFormat: oracledb.OUT_FORMAT_OBJECT,
+            resultSet: true,
+          }
+        );
 
-    return documents;
+        const resultSet = result.resultSet;
+        const documents: Document[] = [];
+
+        if (!resultSet) {
+          throwError(
+            ErrorCode.STATE_INVALID,
+            "The query execution result is missing the expected result set."
+          );
+        }
+
+        try {
+          // Fetch until an empty batch is returned.
+          // eslint-disable-next-line no-constant-condition
+          while (true) {
+            const rows = await resultSet.getRows(100);
+            if (rows.length === 0) break;
+
+            for (const row of rows) {
+              for (const [column, value] of Object.entries(row)) {
+                if (
+                  typeof value === "object" &&
+                  value !== null &&
+                  "getData" in value &&
+                  typeof value.getData === "function"
+                ) {
+                  row[column] = await value.getData();
+                }
+              }
+
+              documents.push(
+                new Document({
+                  pageContent: JSON.stringify(row, (_key, value) =>
+                    typeof value === "bigint" ? value.toString() : value
+                  ),
+                  metadata: Object.fromEntries(
+                    Object.entries(row).filter(([column]) =>
+                      metadataColumnSet.has(column)
+                    )
+                  ),
+                })
+              );
+            }
+          }
+        } catch (error) {
+          try {
+            await resultSet.close();
+          } catch (closeError) {
+            throw new AggregateError(
+              [error, closeError],
+              "Row processing and result set cleanup failed."
+            );
+          }
+          throw error;
+        }
+
+        await resultSet.close();
+        return documents;
+      });
+    } catch (error) {
+      return handleError(error);
+    }
   }
 }

@@ -65,18 +65,19 @@ const loader = new OracleDocLoader(conn, loader_params);
 const docs = await loader.load();
 ```
 
-### OracleAutonomousDatabaseLoader
-Executes a SQL query against Oracle Database and creates one document for each returned row.
+### OracleQueryResultLoader
+Executes an SQL query against Oracle Database and creates one document for each returned row.
 
 ```typescript
-import {OracleAutonomousDatabaseLoader,} from "@oracle/langchain-oracledb";
+import {OracleQueryResultLoader,} from "@oracle/langchain-oracledb";
 
-const loader = new OracleAutonomousDatabaseLoader({
-  query: "SELECT * FROM documents",
-  user,
-  password,
-  connectString,
-  metadata: ["ID", "CATEGORY"],
+const loader = new OracleQueryResultLoader({
+  dbSource: pool,
+  query: `SELECT id, title, content
+          FROM documents
+          WHERE category = :category`,
+  binds: { category: "guides" },
+  metadata: ["ID", "TITLE"],
 });
 
 const documents = await loader.load();

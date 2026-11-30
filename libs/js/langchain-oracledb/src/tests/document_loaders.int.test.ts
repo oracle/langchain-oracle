@@ -1,10 +1,14 @@
 /* eslint-disable no-process-env */
-import { describe, test, expect } from "vitest";
+import { describe, test, expect, beforeAll, afterAll } from "vitest";
 import * as url from "node:url";
 import * as path from "node:path";
 import oracledb from "oracledb";
 import { Document } from "@langchain/core/documents";
-import { OracleDocLoader, OracleAutonomousDatabaseLoader } from "../index.js";
+import {
+  OracleDocLoader,
+  OracleQueryResultLoader,
+  ErrorCode,
+} from "../index.js";
 
 describe("OracleDocLoader", () => {
   test("Test loading PDF from file", async () => {
@@ -82,13 +86,25 @@ describe("OracleDocLoader", () => {
   });
 });
 
-describe("OracleAutonomousDatabaseLoader", () => {
-  test("creates one document for each query row", async () => {
-    const loader = new OracleAutonomousDatabaseLoader({
-      query: "SELECT level AS n FROM DUAL CONNECT BY level <= 5",
-      user: process.env.ORACLE_USERNAME!,
-      password: process.env.ORACLE_PASSWORD!,
+describe("OracleQueryResultLoader", () => {
+  let pool: oracledb.Pool;
+
+  beforeAll(async () => {
+    pool = await oracledb.createPool({
+      user: process.env.ORACLE_USERNAME,
+      password: process.env.ORACLE_PASSWORD,
       connectString: process.env.ORACLE_DSN,
+    });
+  });
+
+  afterAll(async () => {
+    await pool.close();
+  });
+
+  test("creates one document for each query row", async () => {
+    const loader = new OracleQueryResultLoader({
+      dbSource: pool,
+      query: "SELECT level AS n FROM DUAL CONNECT BY level <= 5",
     });
 
     const docs = await loader.load();
@@ -98,11 +114,9 @@ describe("OracleAutonomousDatabaseLoader", () => {
   });
 
   test("serializes all row columns into pageContent", async () => {
-    const loader = new OracleAutonomousDatabaseLoader({
+    const loader = new OracleQueryResultLoader({
+      dbSource: pool,
       query: "SELECT 'hello' AS greeting, 'world' AS target FROM DUAL",
-      user: process.env.ORACLE_USERNAME!,
-      password: process.env.ORACLE_PASSWORD!,
-      connectString: process.env.ORACLE_DSN,
     });
 
     const docs = await loader.load();
@@ -111,12 +125,10 @@ describe("OracleAutonomousDatabaseLoader", () => {
   });
 
   test("materializes CLOB columns into pageContent", async () => {
-    const loader = new OracleAutonomousDatabaseLoader({
+    const loader = new OracleQueryResultLoader({
+      dbSource: pool,
       query:
         "SELECT TO_CLOB('CLOB integration test content') AS content FROM DUAL",
-      user: process.env.ORACLE_USERNAME!,
-      password: process.env.ORACLE_PASSWORD!,
-      connectString: process.env.ORACLE_DSN,
     });
 
     const docs = await loader.load();
@@ -128,11 +140,9 @@ describe("OracleAutonomousDatabaseLoader", () => {
   });
 
   test("includes only configured columns in document metadata", async () => {
-    const loader = new OracleAutonomousDatabaseLoader({
+    const loader = new OracleQueryResultLoader({
+      dbSource: pool,
       query: "SELECT 1 AS id, 'Alice' AS name, 'ENG' AS dept FROM DUAL",
-      user: process.env.ORACLE_USERNAME!,
-      password: process.env.ORACLE_PASSWORD!,
-      connectString: process.env.ORACLE_DSN,
       metadata: ["ID", "DEPT"],
     });
 
@@ -142,22 +152,18 @@ describe("OracleAutonomousDatabaseLoader", () => {
   });
 
   test("returns no documents when the query returns no rows", async () => {
-    const loader = new OracleAutonomousDatabaseLoader({
+    const loader = new OracleQueryResultLoader({
+      dbSource: pool,
       query: "SELECT 1 AS n FROM DUAL WHERE 1=0",
-      user: process.env.ORACLE_USERNAME!,
-      password: process.env.ORACLE_PASSWORD!,
-      connectString: process.env.ORACLE_DSN,
     });
 
     expect(await loader.load()).toEqual([]);
   });
 
-  test("returns equivalent documents across repeated load", async () => {
-    const loader = new OracleAutonomousDatabaseLoader({
+  test("returns equivalent documents across repeated load calls", async () => {
+    const loader = new OracleQueryResultLoader({
+      dbSource: pool,
       query: "SELECT 42 AS val FROM DUAL",
-      user: process.env.ORACLE_USERNAME!,
-      password: process.env.ORACLE_PASSWORD!,
-      connectString: process.env.ORACLE_DSN,
     });
 
     const docs1 = await loader.load();
@@ -165,5 +171,79 @@ describe("OracleAutonomousDatabaseLoader", () => {
 
     expect(docs1.length).toEqual(docs2.length);
     expect(docs1).toEqual(docs2);
+  });
+
+  test("executes a SELECT query with named binds", async () => {
+    const loader = new OracleQueryResultLoader({
+      dbSource: pool,
+      query: `
+        SELECT 3 AS n
+        FROM DUAL
+        WHERE 3 = :target
+      `,
+      binds: { target: 3 },
+    });
+
+    const documents = await loader.load();
+
+    expect(documents).toHaveLength(1);
+    expect(JSON.parse(documents[0].pageContent)).toEqual({ N: 3 });
+  });
+
+  test("executes a SELECT query with positional binds", async () => {
+    const loader = new OracleQueryResultLoader({
+      dbSource: pool,
+      query: "SELECT 3 AS n FROM DUAL WHERE 3 = :1",
+      binds: [3],
+    });
+
+    const documents = await loader.load();
+
+    expect(documents).toHaveLength(1);
+    expect(JSON.parse(documents[0].pageContent)).toEqual({ N: 3 });
+  });
+
+  test("preserves quoted column names in metadata", async () => {
+    const loader = new OracleQueryResultLoader({
+      dbSource: pool,
+      query: `SELECT 1 AS "documentId", 'text' AS "Content" FROM DUAL`,
+      metadata: ["documentId"],
+    });
+
+    const [document] = await loader.load();
+
+    expect(document.metadata).toEqual({ documentId: 1 });
+    expect(document.metadata).not.toHaveProperty("DOCUMENTID");
+  });
+
+  test("rejects DML without executing it", async () => {
+    const tableName = "LC_QUERY_LOADER_DML_TEST";
+    const connection = await pool.getConnection();
+
+    try {
+      await connection.execute(`DROP TABLE IF EXISTS ${tableName} PURGE`);
+      await connection.execute(`CREATE TABLE ${tableName} (id NUMBER)`);
+      await connection.execute(`INSERT INTO ${tableName} (id) VALUES (1)`, [], {
+        autoCommit: true,
+      });
+
+      const loader = new OracleQueryResultLoader({
+        dbSource: pool,
+        query: `DELETE FROM ${tableName}`,
+      });
+
+      await expect(loader.load()).rejects.toMatchObject({
+        code: ErrorCode.VALIDATION_INVALID_INPUT,
+      });
+
+      const result = await connection.execute<[number]>(
+        `SELECT COUNT(*) FROM ${tableName}`
+      );
+
+      expect(result.rows?.[0][0]).toBe(1);
+    } finally {
+      await connection.execute(`DROP TABLE IF EXISTS ${tableName} PURGE`);
+      await connection.close();
+    }
   });
 });
