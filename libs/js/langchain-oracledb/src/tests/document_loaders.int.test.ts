@@ -139,6 +139,73 @@ describe("OracleQueryResultLoader", () => {
     });
   });
 
+  test("fetches NCLOB and BLOB values into content and metadata", async () => {
+    const loader = new OracleQueryResultLoader({
+      dbSource: pool,
+      query: `SELECT TO_NCLOB('Unicode: café') AS text,
+                     TO_BLOB(HEXTORAW('00017FFF')) AS binary FROM DUAL`,
+      metadata: ["TEXT", "BINARY"],
+    });
+
+    const [document] = await loader.load();
+    const binary = Buffer.from([0, 1, 127, 255]);
+
+    expect(JSON.parse(document.pageContent)).toEqual({
+      TEXT: "Unicode: café",
+      BINARY: binary.toJSON(),
+    });
+    expect(document.metadata.TEXT).toBe("Unicode: café");
+    expect(Buffer.isBuffer(document.metadata.BINARY)).toBe(true);
+    expect(document.metadata.BINARY).toEqual(binary);
+  });
+
+  test("normalizes dates and timestamps in content and metadata", async () => {
+    const connection = await pool.getConnection();
+    try {
+      const loader = new OracleQueryResultLoader({
+        dbSource: connection,
+        query: `SELECT DATE '2026-01-02' AS date_value,
+                       TIMESTAMP '2026-01-02 03:04:05' AS timestamp_value,
+                       TO_TIMESTAMP_TZ('2026-01-02 03:04:05 +02:00',
+                         'YYYY-MM-DD HH24:MI:SS TZH:TZM') AS tz_value,
+                       CAST(TO_TIMESTAMP_TZ('2026-01-02 03:04:05 +02:00',
+                         'YYYY-MM-DD HH24:MI:SS TZH:TZM')
+                         AS TIMESTAMP WITH LOCAL TIME ZONE) AS ltz_value
+                FROM DUAL`,
+        metadata: ["DATE_VALUE", "TIMESTAMP_VALUE", "TZ_VALUE", "LTZ_VALUE"],
+      });
+      const [document] = await loader.load();
+      // DATE and TIMESTAMP use the application's local timezone.
+      const expected = {
+        DATE_VALUE: new Date(2026, 0, 2).toISOString(),
+        TIMESTAMP_VALUE: new Date(2026, 0, 2, 3, 4, 5).toISOString(),
+        TZ_VALUE: "2026-01-02T01:04:05.000Z",
+        LTZ_VALUE: "2026-01-02T01:04:05.000Z",
+      };
+      expect(JSON.parse(document.pageContent)).toEqual(expected);
+      expect(document.metadata).toEqual(expected);
+    } finally {
+      await connection.close();
+    }
+  });
+
+  test.each(["FLOAT32", "FLOAT64", "INT8"])(
+    "normalizes %s vectors in content and metadata",
+    async (format) => {
+      const loader = new OracleQueryResultLoader({
+        dbSource: pool,
+        query: `SELECT TO_VECTOR('[1, -2, 3]', 3, ${format}) AS embedding FROM DUAL`,
+        metadata: ["EMBEDDING"],
+      });
+      const [document] = await loader.load();
+      expect(JSON.parse(document.pageContent)).toEqual({
+        EMBEDDING: [1, -2, 3],
+      });
+      expect(Array.isArray(document.metadata.EMBEDDING)).toBe(true);
+      expect(document.metadata.EMBEDDING).toEqual([1, -2, 3]);
+    }
+  );
+
   test("includes only configured columns in document metadata", async () => {
     const loader = new OracleQueryResultLoader({
       dbSource: pool,

@@ -3,12 +3,13 @@
 import { Document } from "@langchain/core/documents";
 import fs from "node:fs";
 import path from "node:path";
+import { types } from "node:util";
 import oracledb from "oracledb";
 import * as htmlparser2 from "htmlparser2";
 import { BaseDocumentLoader } from "@langchain/core/document_loaders/base";
 import { ErrorCode, handleError, throwError } from "./errors.js";
 import type { BindParameters } from "oracledb";
-import { Client, withConnection } from "./utils.js";
+import { type Client, withConnection } from "./utils.js";
 
 function* listDir(dir: string): Generator<string> {
   const files = fs.readdirSync(dir, { withFileTypes: true });
@@ -224,6 +225,35 @@ export interface OracleQueryResultLoaderParams {
   binds?: BindParameters;
 }
 
+const QUERY_RESULT_BATCH_SIZE = 100;
+
+function queryResultFetchTypeHandler(metadata: oracledb.Metadata<unknown>) {
+  switch (metadata.dbType) {
+    case oracledb.DB_TYPE_CLOB:
+    case oracledb.DB_TYPE_NCLOB:
+      return { type: oracledb.STRING };
+    case oracledb.DB_TYPE_BLOB:
+      return { type: oracledb.BUFFER };
+    case oracledb.DB_TYPE_DATE:
+    case oracledb.DB_TYPE_TIMESTAMP:
+    case oracledb.DB_TYPE_TIMESTAMP_TZ:
+    case oracledb.DB_TYPE_TIMESTAMP_LTZ:
+      return {
+        converter: (value: unknown) =>
+          types.isDate(value) ? value.toISOString() : value,
+      };
+    case oracledb.DB_TYPE_VECTOR:
+      return {
+        converter: (value: unknown) =>
+          ArrayBuffer.isView(value) && !types.isDataView(value)
+            ? Array.from(value as unknown as ArrayLike<number>)
+            : value,
+      };
+    default:
+      return undefined;
+  }
+}
+
 /**
  * Loads Oracle Database SELECT query results as LangChain documents,
  * creating one document per row.
@@ -278,6 +308,7 @@ export class OracleQueryResultLoader extends BaseDocumentLoader {
           this.binds ?? [],
           {
             outFormat: oracledb.OUT_FORMAT_OBJECT,
+            fetchTypeHandler: queryResultFetchTypeHandler,
             resultSet: true,
           }
         );
@@ -296,21 +327,10 @@ export class OracleQueryResultLoader extends BaseDocumentLoader {
           // Fetch until an empty batch is returned.
           // eslint-disable-next-line no-constant-condition
           while (true) {
-            const rows = await resultSet.getRows(100);
+            const rows = await resultSet.getRows(QUERY_RESULT_BATCH_SIZE);
             if (rows.length === 0) break;
 
             for (const row of rows) {
-              for (const [column, value] of Object.entries(row)) {
-                if (
-                  typeof value === "object" &&
-                  value !== null &&
-                  "getData" in value &&
-                  typeof value.getData === "function"
-                ) {
-                  row[column] = await value.getData();
-                }
-              }
-
               documents.push(
                 new Document({
                   pageContent: JSON.stringify(row, (_key, value) =>

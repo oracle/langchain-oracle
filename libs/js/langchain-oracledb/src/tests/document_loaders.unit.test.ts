@@ -117,6 +117,7 @@ describe("OracleQueryResultLoader", () => {
         { id: 1 },
         {
           outFormat: oracledb.OUT_FORMAT_OBJECT,
+          fetchTypeHandler: expect.any(Function),
           resultSet: true,
         }
       );
@@ -137,6 +138,7 @@ describe("OracleQueryResultLoader", () => {
         [42],
         {
           outFormat: oracledb.OUT_FORMAT_OBJECT,
+          fetchTypeHandler: expect.any(Function),
           resultSet: true,
         }
       );
@@ -155,6 +157,38 @@ describe("OracleQueryResultLoader", () => {
     });
   });
 
+  test("configures LOB fetching and normalizes dates and vectors", async () => {
+    const { connection, execute } = mockConnection();
+    await makeLoader(connection).load();
+    const handler = execute.mock.calls[0][2].fetchTypeHandler;
+    for (const dbType of [oracledb.DB_TYPE_CLOB, oracledb.DB_TYPE_NCLOB]) {
+      expect(handler({ dbType })).toEqual({ type: oracledb.STRING });
+    }
+    expect(handler({ dbType: oracledb.DB_TYPE_BLOB })).toEqual({
+      type: oracledb.BUFFER,
+    });
+    for (const dbType of [
+      oracledb.DB_TYPE_DATE,
+      oracledb.DB_TYPE_TIMESTAMP,
+      oracledb.DB_TYPE_TIMESTAMP_TZ,
+      oracledb.DB_TYPE_TIMESTAMP_LTZ,
+    ]) {
+      const { converter } = handler({ dbType });
+      expect(converter(new Date("2026-01-02T03:04:05Z"))).toBe(
+        "2026-01-02T03:04:05.000Z"
+      );
+      expect(converter(null)).toBeNull();
+    }
+    const { converter } = handler({ dbType: oracledb.DB_TYPE_VECTOR });
+    expect(converter(new Float32Array([1, 2]))).toEqual([1, 2]);
+    expect(converter(new Float64Array([1, 2]))).toEqual([1, 2]);
+    expect(converter(new Int8Array([1, 2]))).toEqual([1, 2]);
+    expect(converter(null)).toBeNull();
+    const view = new DataView(new ArrayBuffer(8));
+    expect(converter(view)).toBe(view);
+    expect(handler({ dbType: oracledb.DB_TYPE_NUMBER })).toBeUndefined();
+  });
+
   describe("document creation", () => {
     test("closes the result set after consuming all rows", async () => {
       const { connection, resultSet } = mockConnection([{ ID: 1 }]);
@@ -167,9 +201,8 @@ describe("OracleQueryResultLoader", () => {
 
     test("closes the result set when reading a LOB fails", async () => {
       const error = new Error("LOB read failed");
-      const { connection, resultSet } = mockConnection([
-        { TEXT: { getData: vi.fn().mockRejectedValue(error) } },
-      ]);
+      const { connection, resultSet } = mockConnection();
+      resultSet.getRows.mockRejectedValue(error);
       await expect(makeLoader(connection).load()).rejects.toMatchObject({
         cause: error,
       });
@@ -238,19 +271,17 @@ describe("OracleQueryResultLoader", () => {
       });
     });
 
-    test("materializes LOB values before serializing the row", async () => {
-      const getData = vi.fn().mockResolvedValue("LOB content");
+    test("serializes LOB values materialized by the driver", async () => {
       const { connection } = mockConnection([
         {
           ID: 1,
-          TEXT: { getData },
+          TEXT: "LOB content",
         },
       ]);
 
       const loader = makeLoader(connection);
       const documents = await loader.load();
 
-      expect(getData).toHaveBeenCalledOnce();
       expect(JSON.parse(documents[0].pageContent)).toEqual({
         ID: 1,
         TEXT: "LOB content",
