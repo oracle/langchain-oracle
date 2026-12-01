@@ -239,7 +239,6 @@ describe("OracleVS getByIds", () => {
 });
 
 describe("OracleVS delete", () => {
-  const rawId = Buffer.alloc(16, 1);
   function setup() {
     const execute = vi.fn().mockResolvedValue({});
     const store = new OracleVS(
@@ -253,21 +252,26 @@ describe("OracleVS delete", () => {
     return { execute, store };
   }
 
-  test("validates all IDs before executing deletion", async () => {
+  test("rejects mixed string and Buffer IDs", async () => {
     const { store, execute } = setup();
+
     await expect(
-      store.delete({ ids: ["a", rawId, 42] as (string | Buffer)[] })
-    ).rejects.toThrow(/IDs must be string or Buffers/);
+      store.delete({
+        ids: ["doc-1", Buffer.alloc(16)] as unknown as string[],
+      })
+    ).rejects.toThrow(/IDs must be either all strings or all Buffers/);
+
     expect(execute).not.toHaveBeenCalled();
   });
 
   test("handles large ID groups and preserves bind numbering", async () => {
     const { store, execute } = setup();
     const ids = Array.from({ length: 1001 }, (_, index) => `doc-${index}`);
-    await store.delete({ ids: [...ids, rawId] });
+    await store.delete({ ids: [...ids] });
     expect(execute).toHaveBeenCalledOnce();
     const [sql, binds] = execute.mock.calls[0];
-    expect(sql).toContain(":1000, :1001) OR id IN (:1002)");
-    expect(binds).toEqual([...ids, rawId]);
+    expect(sql).toContain(":1000,:1001)");
+    expect(sql).toContain("external_id IN");
+    expect(binds).toEqual(ids);
   });
 });

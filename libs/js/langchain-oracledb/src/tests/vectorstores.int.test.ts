@@ -1921,39 +1921,14 @@ describe("OracleVectorStore", () => {
     expect((remaining.rows ?? []).map(([id]) => id)).toEqual([idToKeep]);
   });
 
-  test("delete handles mixed string and Buffer IDs", async () => {
-    const { store, ids } = await createStoreWithDocuments({ count: 3 });
-
-    const bufferIdresult = await connection!.execute<[Buffer]>(
-      `SELECT id FROM "${tableName}" WHERE external_id = :1`,
-      [ids[1]],
-      { outFormat: oracledb.OUT_FORMAT_ARRAY }
-    );
-
-    const bufferId = bufferIdresult.rows?.[0]?.[0];
-    if (!bufferId) {
-      throw new Error("Expected an internal Buffer ID");
-    }
-
-    await store.delete({ ids: [ids[0], bufferId] });
-
-    const result = await connection!.execute<[string]>(
-      `SELECT external_id FROM "${tableName}"`,
-      [],
-      { outFormat: oracledb.OUT_FORMAT_ARRAY }
-    );
-
-    expect((result.rows ?? []).map(([id]) => id)).toEqual([ids[2]]);
-  });
-
   test("delete rejects invalid IDs without deleting rows", async () => {
     const { store, ids } = await createStoreWithDocuments({ count: 3 });
     for (const invalidId of [42, null, undefined, {}, true]) {
       await expect(
         store.delete({
-          ids: [ids[0], invalidId, ids[1]] as (string | Buffer)[],
+          ids: [ids[0], invalidId, ids[1]] as unknown as string[],
         })
-      ).rejects.toThrow(/IDs must be string or Buffers/);
+      ).rejects.toThrow(/IDs must be either all strings or all Buffers/);
       const result = await connection!.execute<[string]>(
         `SELECT external_id FROM "${tableName}"`,
         [],
@@ -1980,7 +1955,7 @@ describe("OracleVectorStore", () => {
     const { store, documents } = await createStoreWithDocuments({
       count: 3,
     });
-    await store.delete({ ids: ["missing", Buffer.alloc(16)] });
+    await store.delete({ ids: ["missing"] });
     const result = await connection!.execute<[number]>(
       `SELECT COUNT(*) FROM "${tableName}"`
     );

@@ -1241,7 +1241,7 @@ export class OracleVS extends VectorStore {
    * and are supported for backward compatibility.
    */
   public async delete(params: {
-    ids?: (string | Buffer)[];
+    ids?: string[] | Buffer[];
     deleteAll?: boolean;
   }): Promise<void> {
     let connection: oracledb.Connection | null = null;
@@ -1249,41 +1249,25 @@ export class OracleVS extends VectorStore {
       connection = await this.getConnection();
       const options = { autoCommit: true };
       if (params.ids && params.ids.length > 0) {
-        const externalIds: string[] = [];
-        const internalIds: Buffer[] = [];
-        for (const id of params.ids) {
-          if (typeof id === "string") {
-            externalIds.push(id);
-          } else if (Buffer.isBuffer(id)) {
-            internalIds.push(id);
-          } else {
-            throwError(
-              ErrorCode.VALIDATION_INVALID_INPUT,
-              "IDs must be string or Buffers."
-            );
-          }
-        }
+        // This local union type only makes `.every()` callable.
+        const ids: readonly (string | Buffer)[] = params.ids;
+        let column: string;
 
-        const conditions: string[] = [];
-        if (externalIds.length) {
-          const placeholders = externalIds.map((_, i) => `:${i + 1}`);
-          conditions.push(`external_id IN (${placeholders.join(", ")})`);
-        }
-        if (internalIds.length) {
-          const placeholders = internalIds.map(
-            (_, i) => `:${externalIds.length + i + 1}`
+        if (ids.every((id) => typeof id === "string")) {
+          column = "external_id";
+        } else if (ids.every((id) => Buffer.isBuffer(id))) {
+          column = "id";
+        } else {
+          throwError(
+            ErrorCode.VALIDATION_INVALID_INPUT,
+            "IDs must be either all strings or all Buffers."
           );
-          conditions.push(`id IN (${placeholders.join(", ")})`);
         }
 
-        const query = `DELETE FROM ${this.tableName} WHERE ${conditions.join(
-          " OR "
-        )}`;
-        await connection.execute(
-          query,
-          [...externalIds, ...internalIds],
-          options
-        );
+        const placeholders = ids.map((_, i) => `:${i + 1}`).join(",");
+        const query = `DELETE FROM ${this.tableName} WHERE ${column} IN (${placeholders})`;
+
+        await connection.execute(query, [...ids], options);
       } else if (params.deleteAll) {
         await connection.execute(
           `TRUNCATE TABLE ${this.tableName}`,
