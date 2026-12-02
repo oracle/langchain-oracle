@@ -83,6 +83,10 @@ const loader = new OracleQueryResultLoader({
 const documents = await loader.load();
 ```
 
+`OracleQueryResultLoader` uses its own fetch type handler for every column in the query. It takes precedence over any globally configured `oracledb.fetchTypeHandler`.
+
+By default, the loader fetches Oracle `NUMBER` values as JavaScript numbers. Large integers and decimals with many significant digits can lose precision during the fetch. To preserve their values, use `TO_CHAR` in the `SELECT` list. For example, `SELECT TO_CHAR(id) AS id FROM documents` returns the ID as a string.
+
 ## Text Splitter
 
 This package includes a text splitter for chunking documents using the database.

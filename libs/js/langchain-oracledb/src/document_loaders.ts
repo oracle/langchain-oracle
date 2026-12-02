@@ -261,6 +261,9 @@ function queryResultFetchTypeHandler(metadata: oracledb.Metadata<unknown>) {
  * `metadata` are also copied into the document metadata and remain included
  * in `pageContent`.
  *
+ * The loader uses its own fetch type handler for every column. To preserve
+ * the exact value of a numeric column, select it as a string with `TO_CHAR`.
+ *
  * @example
  * ```typescript
  * // `pool` is an initialized Oracle Database connection pool.

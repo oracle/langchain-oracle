@@ -124,6 +124,49 @@ describe("OracleQueryResultLoader", () => {
     expect(docs[0].pageContent).toContain("world");
   });
 
+  test("overrides the global fetch handler and preserves large IDs with TO_CHAR", async () => {
+    const query = "SELECT id FROM (SELECT 9007199254740993 AS id FROM DUAL)";
+    const connection = await pool.getConnection();
+    const previousHandler = oracledb.fetchTypeHandler;
+    try {
+      oracledb.fetchTypeHandler = (column) =>
+        column.dbType === oracledb.DB_TYPE_NUMBER
+          ? { type: oracledb.STRING }
+          : undefined;
+
+      // The global handler fetches the ID as a string
+      const direct = await connection.execute(query, [], {
+        outFormat: oracledb.OUT_FORMAT_OBJECT,
+      });
+      expect(direct.rows).toEqual([{ ID: "9007199254740993" }]);
+
+      // Even though the global handler requests a string, the loader uses its
+      // own handler and fetches the ID as a rounded number
+      const loader = new OracleQueryResultLoader({
+        dbSource: connection,
+        query,
+        metadata: ["ID"],
+      });
+      const [document] = await loader.load();
+      expect(JSON.parse(document.pageContent).ID).toBe(9007199254740992);
+      expect(document.metadata.ID).toBe(9007199254740992);
+
+      // TO_CHAR preserves the exact representation
+      const textLoader = new OracleQueryResultLoader({
+        dbSource: connection,
+        query:
+          "SELECT TO_CHAR(id) AS id FROM (SELECT 9007199254740993 AS id FROM DUAL)",
+        metadata: ["ID"],
+      });
+      const [textDocument] = await textLoader.load();
+      expect(JSON.parse(textDocument.pageContent).ID).toBe("9007199254740993");
+      expect(textDocument.metadata.ID).toBe("9007199254740993");
+    } finally {
+      oracledb.fetchTypeHandler = previousHandler;
+      await connection.close();
+    }
+  });
+
   test("materializes CLOB columns into pageContent", async () => {
     const loader = new OracleQueryResultLoader({
       dbSource: pool,
