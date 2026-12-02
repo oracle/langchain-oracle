@@ -1210,7 +1210,7 @@ export class OracleVS extends VectorStore {
 
       const resultSet = await connection.execute<
         [string, string | null, Metadata | null]
-      >(query, [...ids], {
+      >(query, ids, {
         outFormat: oracledb.OUT_FORMAT_ARRAY,
         fetchInfo: {
           TEXT: { type: oracledb.STRING },
@@ -1267,7 +1267,7 @@ export class OracleVS extends VectorStore {
         const placeholders = ids.map((_, i) => `:${i + 1}`).join(",");
         const query = `DELETE FROM ${this.tableName} WHERE ${column} IN (${placeholders})`;
 
-        await connection.execute(query, [...ids], options);
+        await connection.execute(query, params.ids, options);
       } else if (params.deleteAll) {
         await connection.execute(
           `TRUNCATE TABLE ${this.tableName}`,
