@@ -177,3 +177,101 @@ describe("sparse vector element format (#297)", () => {
     expect(sv.numDimensions).toBe(3);
   });
 });
+
+describe("OracleVS getByIds", () => {
+  const makeStore = (client: OracleDBVSArgs["client"]) => {
+    const embeddings = {
+      embedDocuments: vi.fn(),
+      embedQuery: vi.fn(),
+    } as unknown as EmbeddingsInterface;
+
+    return new OracleVS(embeddings, {
+      client,
+      tableName: "GET_BY_IDS",
+      query: "test",
+    });
+  };
+
+  test("queries external IDs and maps the returned rows to documents", async () => {
+    const execute = vi.fn().mockResolvedValue({
+      rows: [
+        ["doc-2", "Second document", { category: "second" }],
+        ["doc-1", null, null],
+      ],
+    });
+    const connection = {
+      execute,
+      close: vi.fn(),
+    } as unknown as oracledb.Connection;
+    const store = makeStore(connection);
+
+    const documents = await store.getByIds(["doc-1", "missing", "doc-2"]);
+
+    expect(execute).toHaveBeenCalledOnce();
+    const [sql, binds] = execute.mock.calls[0];
+    expect(sql).toMatch(/WHERE external_id IN \(:1,:2,:3\)/);
+    expect(binds).toEqual(["doc-1", "missing", "doc-2"]);
+    expect(documents).toEqual([
+      expect.objectContaining({
+        id: "doc-2",
+        pageContent: "Second document",
+        metadata: { category: "second" },
+      }),
+      expect.objectContaining({
+        id: "doc-1",
+        pageContent: "",
+        metadata: {},
+      }),
+    ]);
+  });
+
+  test("returns an empty array without querying the database", async () => {
+    const execute = vi.fn();
+    const connection = {
+      execute,
+      close: vi.fn(),
+    } as unknown as oracledb.Connection;
+    const store = makeStore(connection);
+
+    await expect(store.getByIds([])).resolves.toEqual([]);
+    expect(execute).not.toHaveBeenCalled();
+  });
+});
+
+describe("OracleVS delete", () => {
+  function setup() {
+    const execute = vi.fn().mockResolvedValue({});
+    const store = new OracleVS(
+      { embedDocuments: vi.fn(), embedQuery: vi.fn() },
+      {
+        client: { execute, close: vi.fn() } as unknown as oracledb.Connection,
+        tableName: "DELETE_IDS",
+        query: "test",
+      }
+    );
+    return { execute, store };
+  }
+
+  test("rejects mixed string and Buffer IDs", async () => {
+    const { store, execute } = setup();
+
+    await expect(
+      store.delete({
+        ids: ["doc-1", Buffer.alloc(16)] as unknown as string[],
+      })
+    ).rejects.toThrow(/IDs must be either all strings or all Buffers/);
+
+    expect(execute).not.toHaveBeenCalled();
+  });
+
+  test("handles large ID groups and preserves bind numbering", async () => {
+    const { store, execute } = setup();
+    const ids = Array.from({ length: 1001 }, (_, index) => `doc-${index}`);
+    await store.delete({ ids: [...ids] });
+    expect(execute).toHaveBeenCalledOnce();
+    const [sql, binds] = execute.mock.calls[0];
+    expect(sql).toContain(":1000,:1001)");
+    expect(sql).toContain("external_id IN");
+    expect(binds).toEqual(ids);
+  });
+});
