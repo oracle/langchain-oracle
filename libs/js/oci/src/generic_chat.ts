@@ -39,7 +39,10 @@ import type { OciGenAiModelCallOptions } from "./types.js";
 
 const {
   AssistantMessage,
+  AudioContent,
+  DocumentContent,
   GenericChatRequest,
+  ImageContent,
   SystemMessage,
   TextContent,
   ToolChoiceAuto,
@@ -48,6 +51,7 @@ const {
   ToolChoiceRequired,
   ToolMessage,
   UserMessage,
+  VideoContent,
 } = models;
 type GenericChatRequest = models.GenericChatRequest;
 type GenericChatResponse = models.GenericChatResponse;
@@ -310,26 +314,37 @@ export class OciGenAiGenericChat extends OciGenAiBaseChat<GenericCallOptions> {
     baseMessage: BaseMessage
   ): Message {
     const messageType: string = baseMessage.getType();
-    const text = OciGenAiBaseChat._contentToText(baseMessage.content);
+    const toolCalls = (baseMessage as { tool_calls?: unknown[] }).tool_calls;
+    const content =
+      messageType === "ai" &&
+      Array.isArray(baseMessage.content) &&
+      baseMessage.content.length === 0 &&
+      Array.isArray(toolCalls) &&
+      toolCalls.length > 0
+        ? []
+        : OciGenAiGenericChat._convertContent(baseMessage.content);
 
     switch (messageType) {
       case "ai":
-        return OciGenAiGenericChat._createAssistantMessage(baseMessage, text);
+        return OciGenAiGenericChat._createAssistantMessage(
+          baseMessage,
+          content
+        );
 
       case "tool": {
         const toolMessage = baseMessage as LangChainToolMessage;
         return <ToolMessage>{
           role: ToolMessage.role,
           toolCallId: toolMessage.tool_call_id,
-          content: OciGenAiGenericChat._createTextContent(text),
+          content,
         };
       }
 
       case "system":
-        return OciGenAiGenericChat._createMessage(SystemMessage.role, text);
+        return { role: SystemMessage.role, content };
 
       case "human":
-        return OciGenAiGenericChat._createMessage(UserMessage.role, text);
+        return { role: UserMessage.role, content };
 
       default:
         throw new Error(`Message type '${messageType}' is not supported`);
@@ -338,7 +353,7 @@ export class OciGenAiGenericChat extends OciGenAiBaseChat<GenericCallOptions> {
 
   static _createAssistantMessage(
     baseMessage: BaseMessage,
-    text: string
+    content: models.ChatContent[]
   ): Message {
     const toolCalls =
       (
@@ -354,16 +369,18 @@ export class OciGenAiGenericChat extends OciGenAiBaseChat<GenericCallOptions> {
         );
       }
     }
-    const content =
-      text || toolCalls.length === 0
-        ? { content: OciGenAiGenericChat._createTextContent(text) }
+    const messageContent =
+      content.some(
+        (part) => part.type !== TextContent.type || (part as TextContent).text
+      ) || toolCalls.length === 0
+        ? { content }
         : {};
 
     return {
       role: AssistantMessage.role,
-      // OCI Generic supports assistant content alongside tool calls. Retain
-      // non-empty text so an agent history round trip does not lose it.
-      ...content,
+      // Preserve non-empty text and media content alongside tool calls
+      // so agent history round trips do not lose message content.
+      ...messageContent,
       ...(toolCalls.length > 0
         ? {
             toolCalls: toolCalls.map((toolCall) => ({
@@ -377,13 +394,6 @@ export class OciGenAiGenericChat extends OciGenAiBaseChat<GenericCallOptions> {
     } as Message;
   }
 
-  static _createMessage(role: string, text: string): Message {
-    return {
-      role,
-      content: OciGenAiGenericChat._createTextContent(text),
-    };
-  }
-
   static _createTextContent(text: string): TextContent[] {
     return [
       {
@@ -391,6 +401,158 @@ export class OciGenAiGenericChat extends OciGenAiBaseChat<GenericCallOptions> {
         text,
       },
     ];
+  }
+
+  /** Convert LangChain multimodal blocks to OCI Generic chat content. */
+  static _convertContent(
+    content: BaseMessage["content"]
+  ): models.ChatContent[] {
+    if (typeof content === "string") {
+      return this._createTextContent(content);
+    }
+    if (!Array.isArray(content) || content.length === 0) {
+      throw new Error("Unsupported message content");
+    }
+
+    // Preserve the existing single-part representation for text-only turns.
+    if (
+      content.every(
+        (item) =>
+          typeof item === "object" &&
+          item !== null &&
+          item.type === "text" &&
+          typeof item.text === "string"
+      )
+    ) {
+      return this._createTextContent(
+        content.map((item) => (item as { text: string }).text).join("")
+      );
+    }
+
+    return content.map((item) => {
+      if (typeof item === "string") {
+        return { type: TextContent.type, text: item };
+      }
+      if (!item || typeof item !== "object" || typeof item.type !== "string") {
+        throw new Error("Unsupported message content");
+      }
+      const block = item as Record<string, unknown>;
+      const type = block.type as string;
+      if (type === "text") {
+        if (typeof block.text !== "string") {
+          throw new Error("Text content must have a string 'text' field");
+        }
+        return { type: TextContent.type, text: block.text };
+      }
+
+      return this._convertMediaContent(block);
+    });
+  }
+
+  static _convertMediaContent(
+    block: Record<string, unknown>
+  ):
+    | models.ImageContent
+    | models.DocumentContent
+    | models.VideoContent
+    | models.AudioContent {
+    const type = block.type as string;
+    let kind: "image" | "document" | "video" | "audio";
+    if (type === "media") {
+      const mime = block.mime_type ?? block.mimeType;
+      if (typeof mime !== "string" || !mime) {
+        throw new Error("Media content must have a MIME type");
+      }
+      if (mime.startsWith("image/")) {
+        kind = "image";
+      } else if (mime.startsWith("video/")) {
+        kind = "video";
+      } else if (mime.startsWith("audio/")) {
+        kind = "audio";
+      } else if (mime === "application/pdf") {
+        kind = "document";
+      } else {
+        throw new Error(`Unsupported mime_type for media: ${mime}`);
+      }
+    } else if (["image", "image_url"].includes(type)) {
+      kind = "image";
+    } else if (["document", "document_url", "file"].includes(type)) {
+      kind = "document";
+    } else if (["video", "video_url"].includes(type)) {
+      kind = "video";
+    } else if (["audio", "audio_url"].includes(type)) {
+      kind = "audio";
+    } else {
+      throw new Error(`Unsupported content type: ${type}`);
+    }
+
+    const nested =
+      block[`${kind}_url`] ??
+      block[kind] ??
+      (kind === "document" ? block.file : undefined);
+    const nestedBlock =
+      nested && typeof nested === "object"
+        ? (nested as Record<string, unknown>)
+        : undefined;
+    for (const detail of [block.detail, nestedBlock?.detail]) {
+      if (detail !== undefined && detail !== "auto" && detail !== "AUTO") {
+        throw new Error(`Unsupported OCI ${kind} detail '${String(detail)}'`);
+      }
+    }
+    let url: unknown = type === "media" ? undefined : block.url;
+    if (type !== "media") {
+      if (typeof nested === "string") {
+        url = nested;
+      } else if (nestedBlock) {
+        url = nestedBlock.url ?? url;
+      }
+    }
+    const mediaData =
+      block.base64 ??
+      block.data ??
+      (type === "file" ? nestedBlock?.file_data : undefined);
+    if (
+      url === undefined &&
+      (typeof mediaData === "string" || ArrayBuffer.isView(mediaData))
+    ) {
+      const mime =
+        block.mime_type ??
+        block.mimeType ??
+        nestedBlock?.mime_type ??
+        nestedBlock?.mimeType;
+      const data =
+        typeof mediaData === "string"
+          ? mediaData
+          : Buffer.from(
+              mediaData.buffer,
+              mediaData.byteOffset,
+              mediaData.byteLength
+            ).toString("base64");
+      if (
+        !data ||
+        (!data.startsWith("data:") && (typeof mime !== "string" || !mime))
+      ) {
+        throw new Error(
+          `${type} content must have non-empty data and a MIME type`
+        );
+      }
+      url = data.startsWith("data:") ? data : `data:${mime};base64,${data}`;
+    }
+    if (typeof url !== "string" || !url) {
+      throw new Error(`${type} content must have a non-empty URL`);
+    }
+    switch (kind) {
+      case "image":
+        return { type: ImageContent.type, imageUrl: { url } };
+      case "document":
+        return { type: DocumentContent.type, documentUrl: { url } };
+      case "video":
+        return { type: VideoContent.type, videoUrl: { url } };
+      case "audio":
+        return { type: AudioContent.type, audioUrl: { url } };
+      default:
+        throw new Error(`Unsupported content type: ${type}`);
+    }
   }
 
   static _isGenericResponse(
