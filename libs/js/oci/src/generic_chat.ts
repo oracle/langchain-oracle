@@ -453,12 +453,12 @@ export class OciGenAiGenericChat extends OciGenAiBaseChat<GenericCallOptions> {
     });
   }
 
- /**
-  * Converts a LangChain media block into OCI Generic chat content.
-  * Normalizes different media representations, including remote URLs,
-  * base64 strings, and binary buffers, into the corresponding OCI image,
-  * document, video, or audio content format.
-  */
+  /**
+   * Converts a LangChain media block into OCI Generic chat content.
+   * Normalizes different media representations, including remote URLs,
+   * base64 strings, and binary buffers, into the corresponding OCI image,
+   * document, video, or audio content format.
+   */
   static _convertMediaContent(
     block: Record<string, unknown>
   ):
