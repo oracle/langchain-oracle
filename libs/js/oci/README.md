@@ -14,7 +14,7 @@ This package provides LangChain.js integrations for OCI Generative AI:
 - `OciGenAiCohereChat` for legacy Cohere V1 chat models
 - `OciGenAiEmbeddings` for OCI Generative AI text embeddings
 
-`OciGenAiGenericChat` supports text chat, streaming, token usage and finish metadata, LangChain tool binding, and tool-message turns. This enables the standard LangChain structured-output flow for OCI Generic models.
+`OciGenAiGenericChat` supports text and multimodal input, streaming, token usage and finish metadata, LangChain tool binding, and tool-message turns. This enables the standard LangChain structured-output flow for OCI Generic models.
 
 > [!NOTE]
 >
@@ -94,6 +94,27 @@ const response = await model.invoke(
 
 console.log(response.content);
 ```
+
+## Multimodal input
+
+With an OCI Generic model that supports the chosen modality, pass content blocks in a `HumanMessage`. Both `invoke()` and `stream()` accept the same input. For example:
+
+```ts
+import { HumanMessage } from "@langchain/core/messages";
+
+const message = new HumanMessage({
+  content: [
+    { type: "text", text: "Describe this image." },
+    { type: "image_url", image_url: { url: "data:image/png;base64,..." } },
+  ],
+});
+const response = await model.invoke([message]);
+for await (const chunk of await model.stream([message])) {
+  console.log(chunk.content);
+}
+```
+
+Generic chat also accepts `document_url`, `video_url`, and `audio_url` blocks with a nested `{ url }`, plus the `document`/`file`, `video`, and `audio` aliases. The `media` form accepts base64 `data` or raw bytes and a `mime_type` for images, video, audio, or PDF. The `image`, `file`, `video`, and `audio` blocks can use `url`, base64 `data` or `base64`, or raw bytes in `data`, with `mimeType` when the data is not already a data URI. Binary `ArrayBuffer` views are interpreted as raw bytes. OpenAI-style `file.file_data` accepts a data URI, or base64 with an explicit MIME type. File IDs are not supported. Media detail may be omitted or set to `auto` (or `AUTO`); other values are rejected. The adapter does not check whether a MIME type, including one in a data URI, matches the chosen content type; OCI determines whether the payload is accepted. Supported formats and modalities depend on the selected model. Responses remain text and tool calls. Legacy Cohere V1 chat remains text-only.
 
 By default, the OCI SDK uses the `DEFAULT` profile from `~/.oci/config`.
 
@@ -526,6 +547,16 @@ pnpm test:int
 
 Use model IDs available to your tenancy and region.
 
+To test Generic multimodal input against the exact configured model (without
+model fallback), use a model that accepts image input and run:
+
+```bash
+pnpm exec vitest run --mode int src/tests/multimodal.int.test.ts
+```
+
+The tests send generated images to OCI and check both invocation and streaming.
+Model and region determine which other media types can be tested live.
+
 ### Generic LangGraph tool-round-trip integration test
 
 To run the real Generic LangGraph tool-round-trip test in Phoenix with xAI Grok:
@@ -553,14 +584,14 @@ A caller-provided OCI SDK client remains owned by the caller and is not closed b
 
 ## Limitations
 
-The current integration is intentionally focused on text-based OCI Generative AI chat and text embeddings.
+The available capabilities depend on the OCI API format and selected model.
 
 In particular:
 
 - `OciGenAiCohereChat` uses the legacy Cohere V1 API format.
 - Current Cohere chat models requiring Cohere V2 are not supported by `OciGenAiCohereChat`.
 - Tool-result round trips are supported for the Generic integration, not the legacy Cohere integration.
-- Chat message content is currently text-only. Multimodal message blocks such as images, audio, video, or documents are not supported by the current chat adapter.
+- Generic chat accepts multimodal input when supported by the selected model; legacy Cohere V1 remains text-only. Multimodal output is not supported.
 - `OciGenAiEmbeddings` currently uses OCI's `embedText` API for text embeddings.
 
 ## Additional information

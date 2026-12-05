@@ -294,10 +294,8 @@ export abstract class OciGenAiBaseChat<RequestType> extends BaseChatModel<
     if (messages.length === 0) {
       throw new Error("No messages provided");
     }
-
-    for (const message of messages) {
-      OciGenAiBaseChat._contentToText(message.content);
-    }
+    // Content validation belongs to each provider: Generic supports media,
+    // while legacy Cohere accepts only text.
   }
 
   static _contentToText(content: BaseMessage["content"]): string {
@@ -306,9 +304,6 @@ export abstract class OciGenAiBaseChat<RequestType> extends BaseChatModel<
     }
 
     if (Array.isArray(content)) {
-      // This integration is intentionally text-only until OCI multimodal
-      // conversion is implemented. Reject a mixed array instead of silently
-      // dropping image, document, audio, video, or reasoning blocks.
       const textBlocks = content.filter(
         (block): block is { type: "text"; text: string } =>
           typeof block === "object" &&
@@ -319,15 +314,11 @@ export abstract class OciGenAiBaseChat<RequestType> extends BaseChatModel<
           typeof block.text === "string"
       );
 
-      // Only accept arrays consisting entirely of text blocks. Reject mixed or
-      // non-text payloads (e.g. image_url, audio) early to prevent partial or
-      // silent content drops until OCI multimodal support is explicitly implemented.
       if (textBlocks.length === content.length && textBlocks.length > 0) {
         return textBlocks.map((block) => block.text).join("");
       }
     }
 
-    // Fail fast if content is empty or contains unsupported/multimodal block types.
     throw new Error("Unsupported message content");
   }
 
