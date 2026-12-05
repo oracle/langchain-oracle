@@ -2,6 +2,7 @@
 import { describe, expect, test, vi } from "vitest";
 import { AIMessage, HumanMessage, ToolMessage } from "@langchain/core/messages";
 import { models } from "oci-generativeaiinference";
+import { z } from "zod";
 import { OciGenAiGenericChat } from "../generic_chat.js";
 
 const params = {
@@ -11,6 +12,93 @@ const params = {
 };
 
 describe("Generic multimodal input", () => {
+  test("extracts structured output from an image message", async () => {
+    const chat = vi.fn(async (_request: any) => ({
+      chatResult: {
+        chatResponse: {
+          choices: [
+            {
+              message: {
+                toolCalls: [
+                  {
+                    id: "call-product",
+                    type: "FUNCTION",
+                    name: "extract_product_details",
+                    arguments: JSON.stringify({
+                      productName: "Shoe",
+                      color: "red",
+                      description: "A red shoe",
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      },
+    }));
+    const model = new OciGenAiGenericChat({
+      ...params,
+      client: { chat } as any,
+    });
+    const structured = model.withStructuredOutput(
+      z.object({
+        productName: z.string(),
+        color: z.string(),
+        description: z.string(),
+      }),
+      { name: "extract_product_details" }
+    );
+    const result = await structured.invoke([
+      new HumanMessage({
+        content: [
+          {
+            type: "text",
+            text: "Extract product information from this image.",
+          },
+          { type: "image", url: "https://example.com/product.png" },
+        ],
+      }),
+    ]);
+    expect(result).toEqual({
+      productName: "Shoe",
+      color: "red",
+      description: "A red shoe",
+    });
+    expect(chat).toHaveBeenCalledOnce();
+    expect(chat.mock.calls[0][0].chatDetails.chatRequest).toMatchObject({
+      messages: [
+        {
+          role: "USER",
+          content: [
+            {
+              type: "TEXT",
+              text: "Extract product information from this image.",
+            },
+            {
+              type: "IMAGE",
+              imageUrl: { url: "https://example.com/product.png" },
+            },
+          ],
+        },
+      ],
+      tools: [
+        {
+          type: "FUNCTION",
+          name: "extract_product_details",
+          parameters: {
+            required: expect.arrayContaining([
+              "productName",
+              "color",
+              "description",
+            ]),
+          },
+        },
+      ],
+      toolChoice: { type: "FUNCTION", name: "extract_product_details" },
+    });
+  });
+
   test.each([
     [
       { type: "image_url", image_url: { url: "https://example.com/a.png" } },

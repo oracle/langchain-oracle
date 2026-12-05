@@ -1,6 +1,7 @@
 /* eslint-disable no-process-env */
 import { HumanMessage } from "@langchain/core/messages";
 import { expect, test } from "vitest";
+import { z } from "zod";
 import { OciGenAiGenericChat } from "../generic_chat.js";
 import { OciGenAiNewClientAuthType } from "../types.js";
 
@@ -63,6 +64,44 @@ const newClientParams = {
         }
       : undefined,
 };
+
+liveTest(
+  "Generic structured output extracts details from an image",
+  async () => {
+    const model = new OciGenAiGenericChat({
+      compartmentId,
+      onDemandModelId: modelId,
+      maxRetries: 0,
+      newClientParams,
+    });
+    try {
+      const structured = model.withStructuredOutput(
+        z.object({
+          productName: z.string(),
+          color: z.string(),
+          description: z.string(),
+        }),
+        { name: "extract_product_details" }
+      );
+      const result = await structured.invoke([
+        new HumanMessage({
+          content: [
+            {
+              type: "text",
+              text: "This is a product image of a solid color square card. Extract its product name, predominant color and a short description.",
+            },
+            { type: "image", url: `data:image/png;base64,${redPng}` },
+          ],
+        }),
+      ]);
+      expect(result.productName.length).toBeGreaterThan(0);
+      expect(result.color).toMatch(/\bred\b/i);
+      expect(result.description.length).toBeGreaterThan(0);
+    } finally {
+      await model.close();
+    }
+  }
+);
 
 liveTest.each(cases)(
   "Generic invoke recognizes an image using %s",
