@@ -14,7 +14,7 @@ import oracledb from "oracledb";
 export class OracleEmbeddings extends Embeddings {
   protected conn: oracledb.Connection;
 
-  readonly pref: Record<string, unknown>;
+  readonly pref: Readonly<Record<string, unknown>>;
 
   protected proxy: string;
 

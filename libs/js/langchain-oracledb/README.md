@@ -155,6 +155,32 @@ await history.addMessages(messages);
 const storedMessages = await history.getMessages();
 ```
 
+## Text Search
+Retriever that uses the Oracle Text `CONTAINS` operator for keyword retrieval. 
+
+```typescript
+import { createTextIndex, OracleTextSearchRetriever } from "@oracle/langchain-oracledb";
+
+await createTextIndex(conn, "DOCS_TEXT_IDX", {
+  tableName: "DOCS",
+  columnName: "BODY",
+})
+
+
+const retriever = new OracleTextSearchRetriever({
+  client: conn,
+  tableName: "DOCS",
+  columnName: "BODY",
+  returnedColumns: ["CATEGORY"],
+  topK: 3,
+});
+
+// Return up to 3 matching documents from the support category.
+const docs = await retriever.invoke("database recovery", {
+  filter: { CATEGORY: "support" },
+});
+```
+
 ## Hybrid Search
 Retriever that combines keyword and semantic search using Oracle hybrid vector indexes through the LangChain retriever interface.
 ```typescript
@@ -177,7 +203,7 @@ const retriever = new OracleHybridSearchRetriever({
 
 const docs = await retriever.invoke("database recovery");
 ```
-In hybrid mode, `invoke(query)` uses the query for both keyword and semantic search by default. To provide an Oracle Text expression for keyword search while keeping the query as the semantic input
+In hybrid mode, `invoke(query)` uses the query for both keyword and semantic search by default. To provide an Oracle Text expression for keyword search while keeping the query as the semantic input:
 ```typescript
 const results = await retriever.invoke(
   "How can I restore a database after a failure?",
