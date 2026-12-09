@@ -3,10 +3,13 @@
 import { Document } from "@langchain/core/documents";
 import fs from "node:fs";
 import path from "node:path";
+import { types } from "node:util";
 import oracledb from "oracledb";
 import * as htmlparser2 from "htmlparser2";
 import { BaseDocumentLoader } from "@langchain/core/document_loaders/base";
-import { ErrorCode, throwError } from "./errors.js";
+import { ErrorCode, handleError, throwError } from "./errors.js";
+import type { BindParameters } from "oracledb";
+import { type Client, withConnection } from "./utils.js";
 
 function* listDir(dir: string): Generator<string> {
   const files = fs.readdirSync(dir, { withFileTypes: true });
@@ -212,5 +215,156 @@ export class OracleDocLoader extends BaseDocumentLoader {
     parser.end();
 
     return [text, metadata];
+  }
+}
+
+export interface OracleQueryResultLoaderParams {
+  dbSource: Client;
+  query: string;
+  metadata?: string[];
+  binds?: BindParameters;
+}
+
+const QUERY_RESULT_BATCH_SIZE = 100;
+
+function queryResultFetchTypeHandler(metadata: oracledb.Metadata<unknown>) {
+  switch (metadata.dbType) {
+    case oracledb.DB_TYPE_CLOB:
+    case oracledb.DB_TYPE_NCLOB:
+      return { type: oracledb.STRING };
+    case oracledb.DB_TYPE_BLOB:
+      return { type: oracledb.BUFFER };
+    case oracledb.DB_TYPE_DATE:
+    case oracledb.DB_TYPE_TIMESTAMP:
+    case oracledb.DB_TYPE_TIMESTAMP_TZ:
+    case oracledb.DB_TYPE_TIMESTAMP_LTZ:
+      return {
+        converter: (value: unknown) =>
+          types.isDate(value) ? value.toISOString() : value,
+      };
+    case oracledb.DB_TYPE_VECTOR:
+      return {
+        converter: (value: unknown) =>
+          ArrayBuffer.isView(value) && !types.isDataView(value)
+            ? Array.from(value as unknown as ArrayLike<number>)
+            : value,
+      };
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * Loads Oracle Database SELECT query results as LangChain documents,
+ * creating one document per row.
+ * Each row is serialized as JSON into `pageContent`. Columns specified in
+ * `metadata` are also copied into the document metadata and remain included
+ * in `pageContent`.
+ *
+ * The loader uses its own fetch type handler for every column. To preserve
+ * the exact value of a numeric column, select it as a string with `TO_CHAR`.
+ *
+ * @example
+ * ```typescript
+ * // `pool` is an initialized Oracle Database connection pool.
+ * const loader = new OracleQueryResultLoader({
+ *   dbSource: pool,
+ *   query: `SELECT id, title, content
+ *           FROM documents
+ *           WHERE category = :category`,
+ *   binds: { category: "guides" },
+ *   metadata: ["ID", "TITLE"],
+ * });
+ *
+ * const documents = await loader.load();
+ * ```
+ */
+export class OracleQueryResultLoader extends BaseDocumentLoader {
+  readonly dbSource: Client;
+  readonly query: string;
+  readonly metadata?: string[];
+  readonly binds?: BindParameters;
+
+  constructor(options: OracleQueryResultLoaderParams) {
+    super();
+
+    this.dbSource = options.dbSource;
+    this.query = options.query;
+    this.metadata = options.metadata;
+    this.binds = options.binds;
+  }
+
+  async load(): Promise<Document[]> {
+    const metadataColumnSet = new Set(this.metadata ?? []);
+    try {
+      return await withConnection(this.dbSource, async (connection) => {
+        const statementInfo = await connection.getStatementInfo(this.query);
+
+        if (statementInfo.statementType !== oracledb.STMT_TYPE_SELECT) {
+          throwError(
+            ErrorCode.VALIDATION_INVALID_INPUT,
+            "OracleQueryResultLoader only supports SELECT statements."
+          );
+        }
+        const result = await connection.execute<Record<string, unknown>>(
+          this.query,
+          this.binds ?? [],
+          {
+            outFormat: oracledb.OUT_FORMAT_OBJECT,
+            fetchTypeHandler: queryResultFetchTypeHandler,
+            resultSet: true,
+          }
+        );
+
+        const resultSet = result.resultSet;
+        const documents: Document[] = [];
+
+        if (!resultSet) {
+          throwError(
+            ErrorCode.STATE_INVALID,
+            "The query execution result is missing the expected result set."
+          );
+        }
+
+        try {
+          // Fetch until an empty batch is returned.
+          // eslint-disable-next-line no-constant-condition
+          while (true) {
+            const rows = await resultSet.getRows(QUERY_RESULT_BATCH_SIZE);
+            if (rows.length === 0) break;
+
+            for (const row of rows) {
+              documents.push(
+                new Document({
+                  pageContent: JSON.stringify(row, (_key, value) =>
+                    typeof value === "bigint" ? value.toString() : value
+                  ),
+                  metadata: Object.fromEntries(
+                    Object.entries(row).filter(([column]) =>
+                      metadataColumnSet.has(column)
+                    )
+                  ),
+                })
+              );
+            }
+          }
+        } catch (error) {
+          try {
+            await resultSet.close();
+          } catch (closeError) {
+            throw new AggregateError(
+              [error, closeError],
+              "Row processing and result set cleanup failed."
+            );
+          }
+          throw error;
+        }
+
+        await resultSet.close();
+        return documents;
+      });
+    } catch (error) {
+      return handleError(error);
+    }
   }
 }
