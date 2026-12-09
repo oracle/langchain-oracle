@@ -10,6 +10,7 @@ export const ErrorCode = {
   VECTOR_INVALID_VALUE: "VECTOR_INVALID_VALUE",
   VECTOR_UNSUPPORTED_REPRESENTATION: "VECTOR_UNSUPPORTED_REPRESENTATION",
   VECTOR_INVALID_INDEX_PARAMETERS: "VECTOR_INVALID_INDEX_PARAMETERS",
+  TEXT_SEARCH_INVALID_CONFIGURATION: "TEXT_SEARCH_INVALID_CONFIGURATION",
   STATE_INVALID: "STATE_INVALID",
   QUERY_NO_ROWS_FOUND: "QUERY_NO_ROWS_FOUND",
   CACHE_DESERIALIZATION_FAILED: "CACHE_DESERIALIZATION_FAILED",
@@ -35,6 +36,7 @@ type ErrorArgs = {
   [ErrorCode.VECTOR_INVALID_VALUE]: [message: string];
   [ErrorCode.VECTOR_UNSUPPORTED_REPRESENTATION]: [message: string];
   [ErrorCode.VECTOR_INVALID_INDEX_PARAMETERS]: [invalidKeys: string[]];
+  [ErrorCode.TEXT_SEARCH_INVALID_CONFIGURATION]: [message: string];
   [ErrorCode.STATE_INVALID]: [message: string];
   [ErrorCode.QUERY_NO_ROWS_FOUND]: [];
   [ErrorCode.CACHE_DESERIALIZATION_FAILED]: [];
@@ -133,6 +135,7 @@ const errorMessageFactories: {
   [ErrorCode.VECTOR_UNSUPPORTED_REPRESENTATION]: (message) => message,
   [ErrorCode.VECTOR_INVALID_INDEX_PARAMETERS]: (invalidKeys) =>
     `Invalid parameter(s): ${invalidKeys.join(", ")}`,
+  [ErrorCode.TEXT_SEARCH_INVALID_CONFIGURATION]: (message) => message,
   [ErrorCode.STATE_INVALID]: (message) => message,
   [ErrorCode.QUERY_NO_ROWS_FOUND]: () => "No rows found.",
   [ErrorCode.CACHE_DESERIALIZATION_FAILED]: () =>
