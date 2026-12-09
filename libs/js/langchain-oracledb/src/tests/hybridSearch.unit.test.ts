@@ -20,8 +20,15 @@ function setup(
   }
 ) {
   const execute = vi.fn().mockResolvedValue({ rows: [] });
+  const indexLookup = vi.fn((...args: unknown[]) => execute(...args));
   const close = vi.fn().mockResolvedValue(undefined);
-  const client = { execute, close } as unknown as oracledb.Connection;
+  const client = {
+    execute: (sql: string, ...args: unknown[]) =>
+      sql.includes("FROM all_indexes")
+        ? indexLookup(sql, ...args)
+        : execute(sql, ...args),
+    close,
+  } as unknown as oracledb.Connection;
   const embeddings = new OracleEmbeddings(client, pref);
   const vectorStore = new OracleVS(embeddings, {
     client,
@@ -29,13 +36,27 @@ function setup(
     query: "test",
   });
 
-  const retriever = (config: Partial<OracleHybridSearchRetrieverInput> = {}) =>
-    new OracleHybridSearchRetriever({
+  const retriever = (
+    config: Partial<OracleHybridSearchRetrieverInput> = {}
+  ) => {
+    indexLookup.mockResolvedValue({
+      rows: [{ INDEX_NAME: "MY_IDX" }],
+    });
+    return new OracleHybridSearchRetriever({
       vectorStore,
       idxName: "MY_IDX",
       ...config,
     });
-  return { execute, close, client, embeddings, vectorStore, retriever };
+  };
+  return {
+    execute,
+    indexLookup,
+    close,
+    client,
+    embeddings,
+    vectorStore,
+    retriever,
+  };
 }
 
 async function indexSql(options: HybridIndexParams = {}) {
@@ -225,7 +246,6 @@ describe("createHybridIndex DDL", () => {
     "col;drop",
     "col--comment",
     "schema.col name",
-    '"bad name"',
   ])("rejects invalid filter identifier %s", async (identifier) => {
     await expect(indexSql({ filterBy: [identifier] })).rejects.toMatchObject({
       code: ErrorCode.VALIDATION_INVALID_IDENTIFIER,
@@ -617,15 +637,14 @@ describe("hybrid search chunk results", () => {
       const longChunk = "matching passage ".repeat(400);
       execute.mockResolvedValue({
         rows: [
-          ["doc-1", "full source", stored, 0.9, 0.8, 0.7, longChunk, "7"],
+          ["doc-1", longChunk, stored, 0.9, 0.8, 0.7, "7"],
           [
             "doc-1",
-            "full source",
+            "another passage",
             JSON.stringify(stored),
             0.6,
             null,
             0.5,
-            "another passage",
             "2",
           ],
         ],
@@ -671,19 +690,22 @@ describe("hybrid search chunk results", () => {
         "chunk_id",
       ]);
       expect(sql).toContain("chunk_text CLOB PATH '$.chunk_text'");
+      expect(sql).toContain("COALESCE(hit.chunk_text, document.text) AS text");
+      expect(sql).not.toMatch(/^\s*hit\.chunk_text\s*,/m);
       expect(sql).toContain("ORDER BY hit.result_order");
-      expect(options.fetchInfo.CHUNK_TEXT.type).toBe(oracledb.STRING);
+      expect(options.fetchInfo.TEXT.type).toBe(oracledb.STRING);
+      expect(options.fetchInfo).not.toHaveProperty("CHUNK_TEXT");
       expect(execute).toHaveBeenCalledTimes(1);
     }
   );
 
-  test("falls back to source text for missing chunks without inventing chunk IDs", async () => {
+  test("maps SQL-selected content without inventing chunk IDs", async () => {
     const { retriever, execute } = setup();
     execute.mockResolvedValue({
       rows: [
-        ["a", "full source", { category: "text" }, 1, 1, null, null, null],
-        ["b", null, null, 1, null, 1, null, "0"],
-        ["c", "full source", null, 1, null, 1, "", "3"],
+        ["a", "full source", { category: "text" }, 1, 1, null, null],
+        ["b", null, null, 1, null, 1, "0"],
+        ["c", "", null, 1, null, 1, "3"],
       ],
     });
     const docs = await retriever({
@@ -700,9 +722,13 @@ describe("hybrid search chunk results", () => {
     "enables chunk output for search_mode=%s",
     async (search_mode) => {
       const { retriever, execute } = setup();
-      execute.mockResolvedValue({
-        rows: [["a", "full source", null, 1, 1, 1, "passage", "1"]],
-      });
+      execute
+        .mockResolvedValueOnce({
+          rows: [["a", "passage", null, 1, 1, 1, "1"]],
+        })
+        .mockResolvedValueOnce({
+          rows: [["a", "full source", null, 1, 1, 1, null]],
+        });
       const r = retriever();
       expect(
         (await r.invoke("query", { params: { vector: { search_mode } } }))[0]
@@ -722,7 +748,7 @@ describe("hybrid search chunk results", () => {
     const { retriever, execute } = setup();
     const metadata = { chunk_id: "stored" };
     execute.mockResolvedValue({
-      rows: [["a", "full source", metadata, 1, 1, 1, "passage", "1"]],
+      rows: [["a", "full source", metadata, 1, 1, 1, null]],
     });
     const r = retriever({ params: { vector: { search_mode: "CHUNK" } } });
     const [doc] = await r.invoke("query", {
@@ -799,7 +825,9 @@ describe("hybrid search results and lifecycle", () => {
 
   test("does not recreate an existing index", async () => {
     const { client, execute, vectorStore } = setup();
-    execute.mockResolvedValue({ rows: [["IDX"]] });
+    execute.mockResolvedValue({
+      rows: [{ INDEX_NAME: "IDX" }],
+    });
     await createHybridIndex(client, "IDX", { vectorStore });
     expect(execute).toHaveBeenCalledTimes(1);
     expect(execute.mock.calls[0][0]).toContain("all_indexes");

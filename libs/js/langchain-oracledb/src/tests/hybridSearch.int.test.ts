@@ -667,6 +667,58 @@ describe.skipIf(!hasCredentials)("hybrid search integration", () => {
     }
   );
 
+  test("returns matching passage text in CHUNK mode and full source text in DOCUMENT mode", async () => {
+    const matchingPhrase = "quasar recovery protocol";
+    const source = new Document({
+      pageContent: [
+        "Gardeners plant vegetables and water seedlings during spring. ".repeat(
+          12
+        ),
+        `Administrators follow the ${matchingPhrase} to restore archived backups after a database failure.`,
+        "Chefs prepare fresh ingredients and bake bread every morning. ".repeat(
+          12
+        ),
+      ].join("\n\n"),
+      metadata: { id: "doc_mixed_passages", category: "operations" },
+    });
+    const vs = await storeFromDocuments([source], pool);
+    const pref = await preference(vs, { by: "words", max: 50, overlap: 0 });
+    await createHybridIndex(pool, idxName, { vectorizerPreference: pref });
+    const r = createRetriever(vs, {
+      searchMode: "semantic",
+      // Retrieve all passages so this checks content mapping, not model ranking.
+      k: 20,
+      params: { vector: { search_mode: "CHUNK" } },
+    });
+
+    const chunks = await r.invoke(matchingPhrase);
+    expect(chunks.length).toBeGreaterThan(1);
+    // A distinctive term avoids depending on the exact chunk boundaries.
+    expect(chunks.some((doc) => doc.pageContent.includes("quasar"))).toBe(true);
+    for (const chunk of chunks) {
+      expect(typeof chunk.pageContent).toBe("string");
+      expect(chunk.pageContent.length).toBeGreaterThan(0);
+      expect(chunk.pageContent.length).toBeLessThan(source.pageContent.length);
+      expect(source.pageContent.replace(/\s+/g, " ").trim()).toContain(
+        chunk.pageContent.replace(/\s+/g, " ").trim()
+      );
+      expect(chunk.id).toBe(source.metadata.id);
+      expect(chunk.metadata).toEqual({
+        ...source.metadata,
+        chunk_id: expect.stringMatching(/^\d+$/),
+      });
+    }
+
+    const documents = await r.invoke(matchingPhrase, {
+      params: { vector: { search_mode: "DOCUMENT" } },
+    });
+    expect(documents).toHaveLength(1);
+    expect(documents[0].id).toBe(source.metadata.id);
+    expect(documents[0].pageContent).toBe(source.pageContent);
+    expect(documents[0].metadata).toEqual(source.metadata);
+    expect(documents[0].metadata).not.toHaveProperty("chunk_id");
+  });
+
   test("hybrid CHUNK queries preserve both component scores", async () => {
     const vs = await createChunkedIndexedStore();
     const r = createRetriever(vs, {
