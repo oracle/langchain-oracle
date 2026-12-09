@@ -10,6 +10,7 @@ import { OracleVS } from "./vectorstores.js";
 import { Document } from "@langchain/core/documents";
 import type { RunnableConfig } from "@langchain/core/runnables";
 import oracledb from "oracledb";
+import { types } from "node:util";
 import { ErrorCode, handleError, throwError } from "./errors.js";
 
 // Filters target table columns.
@@ -63,7 +64,7 @@ function generateColumnWhereClause(
       condition !== null &&
       typeof condition === "object" &&
       !Array.isArray(condition) &&
-      !(condition instanceof Date)
+      !types.isDate(condition)
         ? condition
         : { $eq: condition };
 
@@ -128,7 +129,7 @@ function columnCompare(
   const validValue =
     typeof value === "string" ||
     (typeof value === "number" && Number.isFinite(value)) ||
-    (value instanceof Date && !Number.isNaN(value.getTime()));
+    (types.isDate(value) && !Number.isNaN(value.getTime()));
 
   if (!validValue) {
     throwError(ErrorCode.FILTER_INVALID_VALUE, "Unsupported filter value.");
