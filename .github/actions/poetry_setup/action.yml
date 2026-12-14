@@ -61,7 +61,7 @@ runs:
         # Poetry runs under the system python3, not the matrix Python, so
         # the cache depends on the system Python version rather than on
         # inputs.python-version.
-        key: bin-poetry-${{ runner.os }}-${{ runner.arch }}-${{ inputs.poetry-version }}-syspy${{ steps.system-python.outputs.version }}-v3
+        key: bin-poetry-${{ runner.os }}-${{ runner.arch }}-${{ inputs.poetry-version }}-syspy${{ steps.system-python.outputs.version }}-v4
 
     - name: Refresh shell hashtable and fixup softlinks
       if: steps.cache-bin-poetry.outputs.cache-hit == 'true'
@@ -100,7 +100,15 @@ runs:
       # Python 3.10+ only. Poetry itself doesn't need to share the project's
       # interpreter; POETRY_VIRTUALENVS_PREFER_ACTIVE_PYTHON ensures the
       # project venv is still built with the matrix Python.
-      run: pipx install "poetry==$POETRY_VERSION" --python "/usr/bin/python3" --verbose
+      #
+      # Poetry builds that project venv with the virtualenv package installed
+      # next to it, and virtualenv 21.16.0 stopped creating Python 3.9
+      # environments ("virtualenv requires Python 3.10 or later to create
+      # environments"). Keep it below that while 3.9 is in the test matrix;
+      # the cache key above ends in a version suffix to bump when this changes.
+      run: |
+        pipx install "poetry==$POETRY_VERSION" --python "/usr/bin/python3" --verbose
+        pipx inject poetry "virtualenv<21.16" --verbose
 
     - name: Restore pip and poetry cached dependencies
       uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
