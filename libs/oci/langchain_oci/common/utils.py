@@ -165,6 +165,49 @@ class OCIUtils:
         return resolved
 
     @staticmethod
+    def find_recursive_schema_ref(schema: Dict[str, Any]) -> Optional[str]:
+        """Return the name of a ``$defs`` entry that refers back to itself.
+
+        Recursive references cannot be inlined: :meth:`resolve_schema_refs`
+        replaces the repeat with a bare ``{"type": "object"}``, which drops
+        every constraint below that point. Returns ``None`` when the schema
+        has no recursive reference.
+        """
+        defs = schema.get("$defs", {})
+        if not isinstance(defs, dict):
+            return None
+        resolving_stack: List[str] = []
+
+        def find(obj: Any) -> Optional[str]:
+            if isinstance(obj, dict):
+                ref = obj.get("$ref")
+                if isinstance(ref, str) and ref.startswith("#/$defs/"):
+                    key = ref.split("/")[-1]
+                    if key in resolving_stack:
+                        return key
+                    if key not in defs:
+                        return None
+                    resolving_stack.append(key)
+                    try:
+                        return find(defs[key])
+                    finally:
+                        resolving_stack.pop()
+                for name, value in obj.items():
+                    if name == "$defs":
+                        continue
+                    found = find(value)
+                    if found is not None:
+                        return found
+            elif isinstance(obj, list):
+                for item in obj:
+                    found = find(item)
+                    if found is not None:
+                        return found
+            return None
+
+        return find(schema)
+
+    @staticmethod
     def resolve_anyof(obj: Any) -> Any:
         """Resolve Pydantic v2 ``anyOf`` patterns (from ``Optional[T]``).
 

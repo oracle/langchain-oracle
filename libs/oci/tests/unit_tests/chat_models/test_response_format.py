@@ -506,3 +506,90 @@ def test_openai_json_schema_response_format_without_schema_raises(
     llm = ChatOCIGenAI(model_id="meta.llama-3.3-70b-instruct", client=MagicMock())
     with pytest.raises(ValueError, match="needs a 'json_schema' object"):
         _prepared_response_format(llm, response_format=response_format)
+
+
+def _recursive_response_format(strict: bool = True) -> dict:
+    from typing import List
+
+    from pydantic import BaseModel
+
+    class TreeNode(BaseModel):
+        name: str
+        children: List["TreeNode"] = []
+
+    TreeNode.model_rebuild()
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "TreeNode",
+            "schema": TreeNode.model_json_schema(),
+            "strict": strict,
+        },
+    }
+
+
+@pytest.mark.requires("oci")
+@pytest.mark.parametrize(
+    "model_id", ["meta.llama-3.3-70b-instruct", "cohere.command-a-03-2025"]
+)
+@pytest.mark.parametrize("strict", [True, False])
+def test_openai_json_schema_response_format_rejects_recursive_schema(
+    model_id: str, strict: bool
+) -> None:
+    """A recursive schema cannot be inlined without dropping constraints.
+
+    Every child of a tree node needs a name; inlining the recursive `$ref`
+    would send OCI a schema that allows a child without one.
+    """
+    from langchain_core.tools import tool
+
+    @tool
+    def get_weather(city: str) -> str:
+        """Get the current weather for a city."""
+        return "sunny"
+
+    llm = ChatOCIGenAI(model_id=model_id, client=MagicMock())
+    bound = llm.bind_tools(
+        [get_weather], response_format=_recursive_response_format(strict)
+    )
+
+    with pytest.raises(ValueError, match="recursive reference to 'TreeNode'"):
+        _prepared_response_format(llm, **cast(Any, bound).kwargs)
+
+
+def test_find_recursive_schema_ref() -> None:
+    from langchain_oci.common.utils import OCIUtils
+
+    # Reused, but not recursive: the same definition referenced twice.
+    assert (
+        OCIUtils.find_recursive_schema_ref(
+            {
+                "type": "object",
+                "properties": {
+                    "home": {"$ref": "#/$defs/Address"},
+                    "work": {"$ref": "#/$defs/Address"},
+                },
+                "$defs": {"Address": {"type": "object"}},
+            }
+        )
+        is None
+    )
+    assert (
+        OCIUtils.find_recursive_schema_ref(
+            _OPENAI_JSON_SCHEMA_FORMAT["json_schema"]["schema"]  # type: ignore[index]
+        )
+        is None
+    )
+    # Indirect recursion through a second definition.
+    assert (
+        OCIUtils.find_recursive_schema_ref(
+            {
+                "$ref": "#/$defs/A",
+                "$defs": {
+                    "A": {"properties": {"b": {"$ref": "#/$defs/B"}}},
+                    "B": {"properties": {"a": {"items": {"$ref": "#/$defs/A"}}}},
+                },
+            }
+        )
+        == "A"
+    )

@@ -49,7 +49,7 @@ import json
 import os
 
 import pytest
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import HumanMessage, ToolMessage
 from pydantic import BaseModel, Field
 
 from langchain_oci.chat_models import ChatOCIGenAI
@@ -609,6 +609,12 @@ def test_create_agent_structured_response(model_id: str):
     result = agent.invoke(
         {"messages": [HumanMessage(content="What is the weather in Paris right now?")]}
     )
+
+    # The tool has to run first; a structured answer alone could come from a
+    # model that never called it.
+    tool_messages = [m for m in result["messages"] if isinstance(m, ToolMessage)]
+    assert [m.name for m in tool_messages] == ["get_weather"]
+    assert "21 degrees" in str(tool_messages[0].content)
 
     structured = result["structured_response"]
     assert isinstance(structured, _CityWeather)

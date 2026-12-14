@@ -332,7 +332,19 @@ class ChatOCIGenAI(ChatOCIGenAIAsyncMixin, BaseChatModel, OCIGenAIBase):
                 "'schema': {...}}}."
             )
 
-        # OCI doesn't support $ref and $defs, so inline them.
+        # OCI doesn't support $ref and $defs, so they are inlined. A recursive
+        # reference cannot be inlined without dropping the constraints below
+        # it, and the model could then return output the caller's schema
+        # rejects, so refuse it instead of sending a weaker schema.
+        recursive_ref = OCIUtils.find_recursive_schema_ref(json_schema["schema"])
+        if recursive_ref is not None:
+            raise ValueError(
+                "response_format of type 'json_schema' has a recursive "
+                f"reference to '{recursive_ref}'. OCI Generative AI does not "
+                "support '$ref', and a recursive schema cannot be inlined "
+                "without losing its constraints. Use a schema with a fixed "
+                "nesting depth."
+            )
         schema = OCIUtils.resolve_schema_refs(json_schema["schema"])
         response_json_schema = self._provider.oci_response_json_schema(
             name=json_schema.get("name") or schema.get("title", "response"),
