@@ -437,6 +437,44 @@ def test_sync_invoke_with_tools_reraises_when_reasoning_off_is_not_enough():
     assert oci_client.chat.call_count == 2
 
 
+# The same rejection carrying a non-null error code, which the generic
+# parameter handler would otherwise act on.
+FUNCTION_TOOLS_REASONING_BODY_WITH_CODE = FUNCTION_TOOLS_REASONING_BODY.replace(
+    '"code": null', '"code": "unsupported_value"'
+)
+
+
+def test_function_tools_error_with_code_is_not_cleared_once_reasoning_is_off():
+    """A repeat must not fall through to the handler that drops the param."""
+    req = SimpleNamespace(tools=[object()], reasoning_effort="NONE")
+    error = _service_error(message=FUNCTION_TOOLS_REASONING_BODY_WITH_CODE)
+
+    assert adjust_request_for_param_error(error, req) is False
+    assert req.reasoning_effort == "NONE"
+
+
+@pytest.mark.requires("oci")
+def test_sync_invoke_with_tools_stops_after_one_retry_with_error_code():
+    """With a non-null code the retry must not put reasoning back on."""
+    oci_client = MagicMock()
+    llm = ChatOCIGenAI(model_id="openai.gpt-5", client=oci_client)
+
+    seen_efforts = []
+
+    def chat(request):
+        seen_efforts.append(request.chat_request.reasoning_effort)
+        raise _service_error(message=FUNCTION_TOOLS_REASONING_BODY_WITH_CODE)
+
+    oci_client.chat.side_effect = chat
+
+    with pytest.warns(UserWarning, match="reasoning_effort") as caught:
+        with pytest.raises(ServiceError, match="Function tools"):
+            llm.bind_tools([_weather_tool()]).invoke("hi")
+
+    assert seen_efforts == [None, "NONE"]
+    assert len(caught) == 1
+
+
 @pytest.mark.requires("oci")
 @pytest.mark.parametrize("streaming", [False, True])
 async def test_async_with_tools_retries_with_reasoning_off(monkeypatch, streaming):

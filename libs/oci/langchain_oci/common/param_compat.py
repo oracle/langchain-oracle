@@ -169,10 +169,15 @@ def adjust_request_for_param_error(error_payload: Any, chat_request: Any) -> boo
     rejection (caller should re-raise).
     """
     param, code = extract_unsupported_param(error_payload)
-    if param == "reasoning_effort" and disable_reasoning_for_function_tools(
-        error_payload, chat_request
+    if (
+        param == "reasoning_effort"
+        and _FUNCTION_TOOLS_REASONING_MARKER in str(error_payload).lower()
     ):
-        return True
+        # This rejection has one fix only. Decide here, whatever the error
+        # code, so a repeat after reasoning is already off is re-raised and
+        # the generic handler below never clears reasoning_effort, which
+        # would send the request again with reasoning at the model default.
+        return disable_reasoning_for_function_tools(error_payload, chat_request)
     if not param or code not in ("unsupported_value", "unsupported_parameter"):
         return False
     if not drop_unsupported_param(chat_request, param):
