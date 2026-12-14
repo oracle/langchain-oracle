@@ -285,6 +285,36 @@ class BaseOracleSaver(BaseCheckpointSaver[str]):
                 f"to prevent JSON path injection vulnerabilities."
             )
 
+    @staticmethod
+    def _quote_json_path_member(name: Any) -> str:
+        """Render a member name as a quoted step of an Oracle JSON path.
+
+        Nested filter keys are literal JSON member names, so any string is
+        allowed (``display-name``, ``a b``, ``it's``). The name is written as
+        a quoted step with ``"`` and ``\\`` escaped and control characters as
+        ``\\uXXXX``, which keeps it a single step whatever it contains, and
+        the single quote is doubled because the path is itself embedded in a
+        SQL string literal. The name therefore cannot end the step, the path
+        or the literal.
+        """
+        if not isinstance(name, str):
+            raise ValueError(
+                f"Metadata filter keys must be strings, got {type(name).__name__}."
+            )
+        escaped = []
+        for char in name:
+            if char == '"':
+                escaped.append('\\"')
+            elif char == "\\":
+                escaped.append("\\\\")
+            elif ord(char) < 0x20:
+                escaped.append(f"\\u{ord(char):04x}")
+            elif char == "'":
+                escaped.append("''")
+            else:
+                escaped.append(char)
+        return '"' + "".join(escaped) + '"'
+
     def _migrate_pending_sends(
         self,
         pending_sends: list[tuple[str, bytes]],
@@ -493,7 +523,9 @@ class BaseOracleSaver(BaseCheckpointSaver[str]):
                 matching the LangGraph.js Oracle saver and PostgresSaver rather
                 than being reinterpreted as a nested ``a`` -> ``b`` path.
                 """
-                return "$" + "".join(f'."{segment}"' for segment in segments)
+                return "$" + "".join(
+                    f".{self._quote_json_path_member(segment)}" for segment in segments
+                )
 
             def _member_subject(segments: tuple[str, ...]) -> str:
                 """Render ``segments`` as a member of the root filter item ``@``.
@@ -501,15 +533,22 @@ class BaseOracleSaver(BaseCheckpointSaver[str]):
                 ``("user", "a.b")`` becomes ``@."user"."a.b"``, the subject form
                 the LangGraph.js Oracle saver uses inside ``$?(...)``.
                 """
-                return "@" + "".join(f'."{segment}"' for segment in segments)
+                return "@" + "".join(
+                    f".{self._quote_json_path_member(segment)}" for segment in segments
+                )
 
-            def _add_root_predicate(predicate: str) -> None:
+            def _add_root_predicate(
+                predicate: str, passing: list[str] | None = None
+            ) -> None:
                 """Append a JSON-path filter evaluated against the whole document.
 
-                Only our own literals and validated member names reach the path
-                text, so no PASSING clause is needed.
+                Only our own literals and quoted member names reach the path
+                text; string and numeric values arrive through ``passing``.
                 """
-                filter_conditions.append(f"JSON_EXISTS(metadata, '$?({predicate})')")
+                passing_sql = f" PASSING {', '.join(passing)}" if passing else ""
+                filter_conditions.append(
+                    f"JSON_EXISTS(metadata, '$?({predicate})'{passing_sql})"
+                )
 
             def _is_object_predicate(subject: str) -> str:
                 return " && ".join(
@@ -556,11 +595,13 @@ class BaseOracleSaver(BaseCheckpointSaver[str]):
                     predicates.append(_is_object_predicate(subject))
                     for sub_key, sub_value in value.items():
                         # SECURITY: member names become part of the JSON path
-                        # expression; validate exactly like top-level keys.
-                        self._validate_json_path_key(sub_key)
+                        # expression. They are literal names, so they are
+                        # written as quoted, escaped steps rather than
+                        # restricted to a character set.
+                        member = self._quote_json_path_member(sub_key)
                         predicates.append(
                             _element_predicate(
-                                f'{subject}."{sub_key}"', sub_value, passing
+                                f"{subject}.{member}", sub_value, passing
                             )
                         )
                     return " && ".join(predicates)
@@ -572,6 +613,26 @@ class BaseOracleSaver(BaseCheckpointSaver[str]):
             def _add_leaf_condition(segments: tuple[str, ...], value: Any) -> None:
                 """Append a predicate comparing one JSON path to a leaf value."""
                 path = _json_path(segments)
+                if (
+                    len(segments) > 1
+                    and value is not None
+                    and isinstance(value, (bool, int, float, str))
+                ):
+                    # A scalar inside a dict filter compares by JSON type and
+                    # value, exactly like a scalar inside a list filter, so
+                    # {"user": {"active": True}} does not match the string
+                    # "true" and {"user": {"n": 1}} does not match "1".
+                    # ``JSON_VALUE`` returns text and cannot tell them apart.
+                    if isinstance(value, float) and not math.isfinite(value):
+                        raise ValueError("Metadata filter numbers must be finite.")
+                    scalar_passing: list[str] = []
+                    _add_root_predicate(
+                        _element_predicate(
+                            _member_subject(segments), value, scalar_passing
+                        ),
+                        scalar_passing,
+                    )
+                    return
                 if value is None:
                     # Match an explicit JSON null only. ``JSON_VALUE(...) IS
                     # NULL`` is also true for a missing member and for
@@ -650,9 +711,9 @@ class BaseOracleSaver(BaseCheckpointSaver[str]):
                     )
                     for sub_key, sub_value in value.items():
                         # SECURITY: nested keys become part of the JSON path
-                        # expression, so validate them exactly like top-level
-                        # keys to prevent JSON path injection attacks
-                        self._validate_json_path_key(sub_key)
+                        # expression. They are literal member names, written
+                        # as quoted, escaped steps by _json_path and
+                        # _member_subject, so any string is safe here.
                         _expand_filter((*segments, sub_key), sub_value)
                     return
                 _add_leaf_condition(segments, value)

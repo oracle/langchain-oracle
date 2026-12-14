@@ -38,6 +38,19 @@ def _null_predicate(dotted: str) -> str:
     )
 
 
+def _typed_scalar(dotted: str, json_type: str, literal: str | None = None) -> str:
+    """Expected typed predicate for a scalar leaf inside a dict filter.
+
+    With ``literal`` the whole predicate is returned; without it the value is
+    bound, so only the text up to the bind variable is returned.
+    """
+    subject = "@" + "".join(f'."{seg}"' for seg in dotted.split("."))
+    head = (
+        f'JSON_EXISTS(metadata, \'$?({subject}.type() == "{json_type}" && {subject} == '
+    )
+    return f"{head}{literal})')" if literal is not None else f"{head}$FILTER_KEY_"
+
+
 def get_connection_pool():
     """Get or create a connection pool for real execution checks."""
     global _connection_pool
@@ -227,20 +240,16 @@ def _assert_containment_paths(where_clause, param_values, path, value) -> None:
             assert _null_predicate(sub_path) in where_clause
         elif isinstance(sub_value, bool):
             bool_str = "true" if sub_value else "false"
-            assert (
-                f"JSON_VALUE(metadata, '{_jp(sub_path)}') = '{bool_str}'"
-                in where_clause
-            )
+            assert _typed_scalar(sub_path, "boolean", bool_str) in where_clause
         elif isinstance(sub_value, int | float):
-            assert (
-                f"JSON_VALUE(metadata, '{_jp(sub_path)}' RETURNING NUMBER) ="
-                in where_clause
-            )
+            assert _typed_scalar(sub_path, "number") in where_clause
             assert sub_value in param_values.values()
         elif isinstance(sub_value, list):
             _assert_list_containment(where_clause, param_values, sub_path, sub_value)
+        elif sub_value == "":
+            assert _typed_scalar(sub_path, "string", '""') in where_clause
         else:
-            assert f"JSON_VALUE(metadata, '{_jp(sub_path)}') =" in where_clause
+            assert _typed_scalar(sub_path, "string") in where_clause
             assert sub_value in param_values.values()
 
 
