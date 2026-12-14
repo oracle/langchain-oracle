@@ -237,7 +237,11 @@ export type CreateHybridIndexOptions = HybridIndexParams &
     | { vectorizerPreference: OracleVectorizerPreference; vectorStore?: never }
   );
 
-function quoteIdentifierList(values: string[], name: string): string {
+function quoteIdentifierList(
+  values: string[],
+  name: string,
+  suffix = ""
+): string {
   if (!Array.isArray(values) || values.some((v) => typeof v !== "string")) {
     throwError(
       ErrorCode.VALIDATION_INVALID_INPUT,
@@ -259,12 +263,14 @@ function quoteIdentifierList(values: string[], name: string): string {
         );
       }
 
-      return identifier
-        .split(".")
-        .map((part) =>
-          part.startsWith('"') ? part : `"${part.toUpperCase()}"`
-        )
-        .join(".");
+      return (
+        identifier
+          .split(".")
+          .map((part) =>
+            part.startsWith('"') ? part : `"${part.toUpperCase()}"`
+          )
+          .join(".") + suffix
+      );
     })
     .join(",");
 }
@@ -330,11 +336,15 @@ function hybridIndexDDL(
   }
 
   if (params.orderBy !== undefined) {
-    const columns = quoteIdentifierList(params.orderBy, "orderBy");
-    if (columns)
-      clauses.push(
-        `ORDER BY ${columns} ${params.orderByAsc === false ? "DESC" : "ASC"}`
-      );
+    // The direction belongs to each column
+    // (ORDER BY oby_column[desc|asc][, oby_column[desc|asc]]...). Written once
+    // after the list it would apply to the last column only.
+    const columns = quoteIdentifierList(
+      params.orderBy,
+      "orderBy",
+      params.orderByAsc === false ? " DESC" : " ASC"
+    );
+    if (columns) clauses.push(`ORDER BY ${columns}`);
   }
 
   clauses.push(`PARAMETERS ('${parameters.join(" ").replace(/'/g, "''")}')`);

@@ -336,7 +336,8 @@ def _get_hybrid_index_ddl(
 
     Optional clauses:
     - filter_by: list[str] -> FILTER BY clause
-    - order_by: list[str] with order_by_asc -> ORDER BY ... ASC|DESC
+    - order_by: list[str] with order_by_asc -> ORDER BY col ASC|DESC, ...
+      (order_by_asc applies to every column)
     - parallel: int -> PARALLEL N
 
     Args:
@@ -369,13 +370,14 @@ def _get_hybrid_index_ddl(
         ]
         return ".".join(quoted_groups)
 
-    def quote_identifier_list(values: Any, field_name: str) -> str:
+    def quote_identifier_list(values: Any, field_name: str, suffix: str = "") -> str:
         if not isinstance(values, (list, tuple)):
             raise ValueError(f"{field_name} must be a list of column names")
         if not all(isinstance(value, str) for value in values):
             raise ValueError(f"{field_name} must contain only column names")
         return ",".join(
-            quote_filter_order_identifier(value, field_name) for value in values
+            quote_filter_order_identifier(value, field_name) + suffix
+            for value in values
         )
 
     index_parameters = params.get("parameters", {}).copy()
@@ -406,10 +408,12 @@ def _get_hybrid_index_ddl(
     if not isinstance(order_by_asc, bool):
         raise ValueError("order_by_asc must be a boolean")
     if order_by:
+        # The direction belongs to each column
+        # (ORDER BY oby_column[desc|asc][, oby_column[desc|asc]]...). Written
+        # once after the list it would apply to the last column only.
+        direction = " ASC" if order_by_asc else " DESC"
         order_by_str = (
-            "ORDER BY "
-            + quote_identifier_list(order_by, "order_by")
-            + f" {'ASC' if order_by_asc else 'DESC'} "
+            "ORDER BY " + quote_identifier_list(order_by, "order_by", direction) + " "
         )
 
     parallel = params.get("parallel", None)
@@ -446,7 +450,8 @@ def create_hybrid_index(
     are accepted via params:
     - parameters: dict of INDEX PARAMETERS (excluding model/embedder_spec/vectorizer)
     - filter_by: list[str] -> FILTER BY clause
-    - order_by: list[str], order_by_asc: bool -> ORDER BY ... ASC|DESC
+    - order_by: list[str], order_by_asc: bool -> ORDER BY col ASC|DESC, ...
+      (order_by_asc applies to every column)
     - parallel: int -> PARALLEL N
 
     Args:
