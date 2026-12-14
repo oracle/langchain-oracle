@@ -56,12 +56,36 @@ For operations that should be independent of application transactions, use an `o
 
 This package includes a document loader for loading documents from different sources and file formats.
 
+### OracleDocLoader
+Loads documents from files, directories, or database tables
 ```typescript
 import {OracleDocLoader} from "@oracle/langchain-oracledb";
 
 const loader = new OracleDocLoader(conn, loader_params);
 const docs = await loader.load();
 ```
+
+### OracleQueryResultLoader
+Executes an SQL query against Oracle Database and creates one document for each returned row.
+
+```typescript
+import {OracleQueryResultLoader,} from "@oracle/langchain-oracledb";
+
+const loader = new OracleQueryResultLoader({
+  dbSource: pool,
+  query: `SELECT id, title, content
+          FROM documents
+          WHERE category = :category`,
+  binds: { category: "guides" },
+  metadata: ["ID", "TITLE"],
+});
+
+const documents = await loader.load();
+```
+
+`OracleQueryResultLoader` uses its own fetch type handler for every column in the query. It takes precedence over any globally configured `oracledb.fetchTypeHandler`.
+
+By default, the loader fetches Oracle `NUMBER` values as JavaScript numbers. Large integers and decimals with many significant digits can lose precision during the fetch. To preserve their values, use `TO_CHAR` in the `SELECT` list. For example, `SELECT TO_CHAR(id) AS id FROM documents` returns the ID as a string.
 
 ## Text Splitter
 

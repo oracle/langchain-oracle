@@ -1186,8 +1186,62 @@ export class OracleVS extends VectorStore {
     }));
   }
 
+  /**
+   * Retrieves documents by their external IDs.
+   *
+   * Documents whose IDs do not exist are omitted from the result.
+   * The returned documents may not follow the order of the input IDs.
+   *
+   * @param ids - External document IDs.
+   */
+  async getByIds(ids: string[]): Promise<Document[]> {
+    let connection: oracledb.Connection | null = null;
+    try {
+      if (ids.length === 0) {
+        return [];
+      }
+
+      connection = await this.getConnection();
+
+      const placeholders = ids.map((_, index) => `:${index + 1}`).join(",");
+      const query = `SELECT external_id, text, metadata
+         FROM  ${this.tableName}
+         WHERE external_id IN (${placeholders})`;
+
+      const resultSet = await connection.execute<
+        [string, string | null, Metadata | null]
+      >(query, ids, {
+        outFormat: oracledb.OUT_FORMAT_ARRAY,
+        fetchInfo: {
+          TEXT: { type: oracledb.STRING },
+        },
+      });
+
+      return (resultSet.rows ?? []).map(
+        ([id, text, metadata]) =>
+          new Document({
+            id,
+            pageContent: text ?? "",
+            metadata: metadata ?? {},
+          })
+      );
+    } catch (error: unknown) {
+      return handleError(error);
+    } finally {
+      if (connection) {
+        await this.retConnection(connection);
+      }
+    }
+  }
+
+  /**
+   * Deletes documents by their IDs.
+   * String IDs identify documents using the external_id column.
+   * Buffer IDs identify documents using the internal RAW id column
+   * and are supported for backward compatibility.
+   */
   public async delete(params: {
-    ids?: Buffer[];
+    ids?: string[] | Buffer[];
     deleteAll?: boolean;
   }): Promise<void> {
     let connection: oracledb.Connection | null = null;
@@ -1195,14 +1249,25 @@ export class OracleVS extends VectorStore {
       connection = await this.getConnection();
       const options = { autoCommit: true };
       if (params.ids && params.ids.length > 0) {
-        // Dynamically create placeholders
-        const placeholders = params.ids
-          .map((_, index) => `:${index + 1}`)
-          .join(",");
-        // Prepare the query
-        const query = `DELETE FROM ${this.tableName} WHERE id IN (${placeholders})`;
-        // Execute the query with the IDs as bind parameters
-        await connection.execute(query, [...params.ids], options);
+        // This local union type only makes `.every()` callable.
+        const ids: readonly (string | Buffer)[] = params.ids;
+        let column: string;
+
+        if (ids.every((id) => typeof id === "string")) {
+          column = "external_id";
+        } else if (ids.every((id) => Buffer.isBuffer(id))) {
+          column = "id";
+        } else {
+          throwError(
+            ErrorCode.VALIDATION_INVALID_INPUT,
+            "IDs must be either all strings or all Buffers."
+          );
+        }
+
+        const placeholders = ids.map((_, i) => `:${i + 1}`).join(",");
+        const query = `DELETE FROM ${this.tableName} WHERE ${column} IN (${placeholders})`;
+
+        await connection.execute(query, params.ids, options);
       } else if (params.deleteAll) {
         await connection.execute(
           `TRUNCATE TABLE ${this.tableName}`,
