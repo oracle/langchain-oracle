@@ -178,14 +178,19 @@ async def test_scores_vectors_filters_and_long_text(oracle_backend, asynchronous
     embeddings = ContractEmbeddings()
 
     async def check(store):
+        query = [1.0, 0.0, 0.0]
+        search_filter = {"tenant": {"$eq": "a"}}
         if asynchronous:
             ids = await store.aadd_texts(
                 [long_text, "orchard"],
                 [{"tenant": "a"}, {"tenant": "b"}],
                 ids=["one", "two"],
             )
+            scores = await store.asimilarity_search_by_vector_with_relevance_scores(
+                query, k=2, filter=search_filter
+            )
             hits = await store.asimilarity_search_by_vector_returning_embeddings(
-                [1.0, 0.0, 0.0], k=2, filter={"tenant": {"$eq": "a"}}
+                query, k=2, filter=search_filter
             )
         else:
             ids = store.add_texts(
@@ -193,8 +198,11 @@ async def test_scores_vectors_filters_and_long_text(oracle_backend, asynchronous
                 [{"tenant": "a"}, {"tenant": "b"}],
                 ids=["one", "two"],
             )
+            scores = store.similarity_search_by_vector_with_relevance_scores(
+                query, k=2, filter=search_filter
+            )
             hits = store.similarity_search_by_vector_returning_embeddings(
-                [1.0, 0.0, 0.0], k=2, filter={"tenant": {"$eq": "a"}}
+                query, k=2, filter=search_filter
             )
         assert ids == ["one", "two"]
         assert len(hits) == 1
@@ -202,7 +210,11 @@ async def test_scores_vectors_filters_and_long_text(oracle_backend, asynchronous
         assert doc.id == "one" and doc.page_content == long_text
         assert doc.metadata == {"tenant": "a"}
         assert score == pytest.approx(0)
-        assert list(vector) == [1.0, 0.0, 0.0]
+        assert list(vector) == query
+        assert len(scores) == 1
+        scored_doc, distance = scores[0]
+        assert scored_doc == doc
+        assert distance == pytest.approx(score)
         if asynchronous:
             mmr = await store.amax_marginal_relevance_search("oracle", k=1, fetch_k=2)
         else:
@@ -234,6 +246,67 @@ async def test_scores_vectors_filters_and_long_text(oracle_backend, asynchronous
     else:
         with backend_store(oracle_backend, embeddings) as store:
             await check(store)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.asyncio
+async def test_sql_insert_only_reports_mixed_batch_successes(
+    oracle_backend, asynchronous
+):
+    if oracle_backend not in ("sql", "sql-pool"):
+        pytest.skip("SQL batch error contract")
+    embeddings = ContractEmbeddings()
+    ids = ["first", "existing", "last"]
+    texts = ["oracle first", "attempted replacement", "oracle last"]
+    metadata = [{"order": "first"}, {"order": "replacement"}, {"order": "last"}]
+    original_metadata = {"order": "original"}
+
+    if asynchronous:
+        async with async_backend_store(oracle_backend, embeddings) as store:
+            store.mutate_on_duplicate = False
+            await store.aadd_texts(
+                ["oracle original"], [original_metadata], ids=["existing"]
+            )
+            inserted = await store.aadd_texts(texts, metadata, ids=ids)
+            docs = await store.aget_by_ids(ids)
+    else:
+        with backend_store(oracle_backend, embeddings) as store:
+            store.mutate_on_duplicate = False
+            store.add_texts(["oracle original"], [original_metadata], ids=["existing"])
+            inserted = store.add_texts(texts, metadata, ids=ids)
+            docs = store.get_by_ids(ids)
+
+    assert inserted == ["first", "last"]
+    assert metadata == [{"order": "first"}, {"order": "replacement"}, {"order": "last"}]
+    assert {doc.id: (doc.page_content, doc.metadata) for doc in docs} == {
+        "first": ("oracle first", {"order": "first"}),
+        "existing": ("oracle original", {"order": "original"}),
+        "last": ("oracle last", {"order": "last"}),
+    }
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.asyncio
+async def test_sql_delete_removes_only_requested_ids(oracle_backend, asynchronous):
+    if oracle_backend not in ("sql", "sql-pool"):
+        pytest.skip("SQL delete contract")
+    embeddings = ContractEmbeddings()
+    ids = ["delete-first", "keep", "delete-last"]
+    texts = ["oracle first", "oracle keep", "oracle last"]
+    delete_ids = [ids[0], "absent", ids[2]]
+
+    if asynchronous:
+        async with async_backend_store(oracle_backend, embeddings) as store:
+            assert await store.aadd_texts(texts, ids=ids) == ids
+            await store.adelete(delete_ids)
+            docs = await store.aget_by_ids(ids)
+    else:
+        with backend_store(oracle_backend, embeddings) as store:
+            assert store.add_texts(texts, ids=ids) == ids
+            store.delete(delete_ids)
+            docs = store.get_by_ids(ids)
+
+    assert [(doc.id, doc.page_content) for doc in docs] == [("keep", "oracle keep")]
 
 
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])

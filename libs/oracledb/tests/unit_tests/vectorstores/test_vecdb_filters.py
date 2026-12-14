@@ -1,16 +1,40 @@
 # Copyright (c) 2026 Oracle and/or its affiliates.
 # Licensed under the Universal Permissive License v 1.0 as shown at https://oss.oracle.com/licenses/upl/
-"""OracleVS filters must never silently acquire QBE semantics."""
+"""OracleVS filter validation and VecDB filter translation."""
 
 from copy import deepcopy
 
 import pytest
 
+from langchain_oracledb import OracleVS
 from langchain_oracledb.vectorstores._vecdb_adapter import search_request
 from langchain_oracledb.vectorstores._vecdb_filters import (
     SQLFilterRequired,
     translate_filter,
 )
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    "method_name",
+    [
+        "similarity_search_by_vector_with_relevance_scores",
+        "similarity_search_by_vector_returning_embeddings",
+    ],
+    ids=["scores", "embeddings"],
+)
+@pytest.mark.asyncio
+async def test_vector_search_rejects_conflicting_filter_arguments(
+    method_name, asynchronous
+):
+    # Validation must run before the method needs a backend or connection.
+    store = OracleVS.__new__(OracleVS)
+    search = getattr(store, f"a{method_name}" if asynchronous else method_name)
+
+    with pytest.raises(ValueError, match="Specify only one of 'filter' or 'db_filter'"):
+        result = search([1.0], filter={"tenant": "a"}, db_filter={"tenant": "b"})
+        if asynchronous:
+            await result
 
 
 @pytest.mark.parametrize(
