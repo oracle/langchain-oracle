@@ -7,8 +7,15 @@ from unittest.mock import MagicMock, patch
 
 import oci
 import pytest
+from oci.exceptions import ServiceError
 
 from langchain_oci.chat_models import ChatOCIGenAI
+from langchain_oci.common import async_support
+from langchain_oci.common.async_support import (
+    OCIAsyncClient,
+    OCIAsyncRequestError,
+    sync_client_retry_strategy,
+)
 from langchain_oci.common.auth import (
     _resolve_retry_strategy,
     create_oci_client_kwargs,
@@ -126,3 +133,206 @@ class TestChatModelConstructor:
 
         assert llm.timeout == (5, 20)
         assert llm.max_retries == 3
+
+
+ENDPOINT = "https://inference.generativeai.us-chicago-1.oci.oraclecloud.com"
+
+
+def _throttled() -> ServiceError:
+    return ServiceError(
+        status=429, code="TooManyRequests", headers={}, message="slow down"
+    )
+
+
+class TestAsyncClientRetries:
+    """``max_retries`` has to reach the async client, not only the sync one."""
+
+    def test_sync_strategy_is_passed_to_the_native_client(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        built: Dict[str, Any] = {}
+
+        class FakeNative:
+            def __init__(self, config: Dict[str, Any], **kwargs: Any):
+                built.update(kwargs)
+
+        monkeypatch.setattr(
+            async_support, "_load_native_async_client_cls", lambda: FakeNative
+        )
+        strategy = _resolve_retry_strategy(2)
+        OCIAsyncClient(
+            service_endpoint=ENDPOINT, signer=MagicMock(), retry_strategy=strategy
+        )
+        assert built["retry_strategy"] is strategy
+
+        built.clear()
+        OCIAsyncClient(service_endpoint=ENDPOINT, signer=MagicMock())
+        assert "retry_strategy" not in built
+
+    def test_only_sdk_strategies_are_taken_from_the_sync_client(self) -> None:
+        strategy = _resolve_retry_strategy(0)
+        assert sync_client_retry_strategy(MagicMock(retry_strategy=strategy)) is (
+            strategy
+        )
+        # A mocked client's attribute is not a strategy the SDK can run.
+        assert sync_client_retry_strategy(MagicMock()) is None
+        assert sync_client_retry_strategy(object()) is None
+
+    @pytest.mark.parametrize("build", ["chat", "llm", "embeddings", "rerank"])
+    def test_models_forward_the_sync_strategy(
+        self, build: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from langchain_oci import OCIGenAI, OCIGenAIEmbeddings, OCIGenAIRerank
+
+        built: Dict[str, Any] = {}
+
+        class FakeNative:
+            def __init__(self, config: Dict[str, Any], **kwargs: Any):
+                built.update(kwargs)
+
+        monkeypatch.setattr(
+            async_support, "_load_native_async_client_cls", lambda: FakeNative
+        )
+        strategy = _resolve_retry_strategy(0)
+        sync_client = MagicMock(retry_strategy=strategy)
+        sync_client.base_client.config = {}
+        sync_client.base_client.timeout = (5, 60)
+        common: Dict[str, Any] = {
+            "client": sync_client,
+            "service_endpoint": ENDPOINT,
+            "compartment_id": "ocid1.compartment.oc1..example",
+        }
+        model: Any
+        if build == "chat":
+            model = ChatOCIGenAI(model_id="meta.llama-3.3-70b-instruct", **common)
+        elif build == "llm":
+            model = OCIGenAI(model_id="cohere.command", **common)
+        elif build == "embeddings":
+            model = OCIGenAIEmbeddings(model_id="cohere.embed-v4.0", **common)
+        else:
+            model = OCIGenAIRerank(model_id="cohere.rerank-v3.5", **common)
+
+        model._async_client
+
+        assert built["retry_strategy"] is strategy
+        assert built["timeout"] == (5, 60)
+
+    @pytest.mark.parametrize(
+        ("max_retries", "expected_requests"), [(0, 1), (2, 3), (None, 8)]
+    )
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_request_count_on_a_retryable_429(
+        self,
+        max_retries: Optional[int],
+        expected_requests: int,
+        stream: bool,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Counts the requests the real native client sends on a 429."""
+        if async_support._load_native_async_client_cls() is None:
+            pytest.skip("installed oci SDK has no native async client")
+        monkeypatch.setattr("time.sleep", lambda seconds: None)
+
+        client = OCIAsyncClient(
+            service_endpoint=ENDPOINT,
+            # A signer type the SDK accepts without a config file.
+            signer=MagicMock(
+                spec=oci.auth.signers.InstancePrincipalsSecurityTokenSigner
+            ),
+            config={"region": "us-chicago-1"},
+            retry_strategy=_resolve_retry_strategy(max_retries),
+        )
+        assert client._native is not None, "native client was not constructed"
+        requests_sent = 0
+
+        async def send(self: Any, *args: Any, **kwargs: Any) -> Any:
+            nonlocal requests_sent
+            requests_sent += 1
+            raise _throttled()
+
+        # The SDK class uses __slots__, so the stub goes on the class.
+        monkeypatch.setattr(
+            type(client._native.async_base_client), "_call_with_circuit_breaker", send
+        )
+
+        with pytest.raises(OCIAsyncRequestError) as raised:
+            async for _ in client.chat_async("c", {}, {}, stream=stream):
+                pass
+        await client.close()
+
+        assert raised.value.status == 429
+        assert requests_sent == expected_requests
+
+
+class TestAsyncFallbackTimeout:
+    """The aiohttp fallback keeps connect and read limits apart."""
+
+    @pytest.fixture
+    def client(self, monkeypatch: pytest.MonkeyPatch) -> OCIAsyncClient:
+        monkeypatch.setattr(
+            async_support, "_load_native_async_client_cls", lambda: None
+        )
+        return OCIAsyncClient(
+            service_endpoint=ENDPOINT, signer=MagicMock(), timeout=(5, 60)
+        )
+
+    def test_tuple_maps_to_connect_and_socket_read_limits(
+        self, client: OCIAsyncClient
+    ) -> None:
+        timeout = client._fallback_timeout(None)
+
+        assert timeout.sock_connect == 5
+        assert timeout.connect == 5
+        assert timeout.sock_read == 60
+        # No whole-request deadline: a stream that keeps delivering chunks
+        # for longer than the read timeout must not be cut off.
+        assert timeout.total is None
+
+    def test_per_call_timeout_replaces_the_read_limit_only(
+        self, client: OCIAsyncClient
+    ) -> None:
+        timeout = client._fallback_timeout(120)
+
+        assert (timeout.sock_connect, timeout.sock_read) == (5, 120)
+        assert timeout.total is None
+
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_request_is_sent_with_the_split_limits(
+        self, stream: bool, client: OCIAsyncClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sent: Dict[str, Any] = {}
+
+        class FakeResponse:
+            status = 200
+            content = MagicMock()
+
+            async def __aenter__(self) -> "FakeResponse":
+                return self
+
+            async def __aexit__(self, *exc: Any) -> None:
+                return None
+
+            async def json(self) -> Dict[str, Any]:
+                return {"ok": True}
+
+        class FakeSession:
+            def request(self, method: str, url: str, **kwargs: Any) -> FakeResponse:
+                sent.update(kwargs)
+                return FakeResponse()
+
+        async def get_session() -> FakeSession:
+            return FakeSession()
+
+        async def no_events(content: Any) -> Any:
+            return
+            yield  # pragma: no cover
+
+        monkeypatch.setattr(client, "_get_session", get_session)
+        monkeypatch.setattr(client, "_parse_sse_async", no_events)
+        monkeypatch.setattr(client, "_sign_headers", lambda *a, **k: {})
+
+        async for _ in client.chat_async("c", {}, {}, stream=stream):
+            pass
+
+        timeout = sent["timeout"]
+        assert (timeout.total, timeout.sock_connect, timeout.sock_read) == (None, 5, 60)

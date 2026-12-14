@@ -200,8 +200,11 @@ class TestNativeConstruction:
     def test_fallback_timeout_defaults_to_read_timeout(
         self, client: OCIAsyncClient
     ) -> None:
-        assert client._fallback_timeout(None) == client.timeout[1] == 240
-        assert client._fallback_timeout(7) == 7
+        default = client._fallback_timeout(None)
+        assert client.timeout == (10, 240)
+        assert (default.sock_connect, default.sock_read) == (10, 240)
+        assert default.total is None
+        assert client._fallback_timeout(7).sock_read == 7
 
 
 class TestNativeChat:

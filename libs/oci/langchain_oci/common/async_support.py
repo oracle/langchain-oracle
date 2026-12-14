@@ -96,6 +96,25 @@ def _get_oci_genai_api_version() -> str:
 OCI_GENAI_API_VERSION = _get_oci_genai_api_version()
 
 
+def sync_client_retry_strategy(client: Any) -> Optional[Any]:
+    """Return the retry strategy the sync SDK client was built with.
+
+    The async client is derived from the sync one, so it has to retry the
+    same way (``max_retries`` on the model sets the sync client's strategy).
+    Anything that is not an SDK retry strategy -- for example the attribute
+    of a mocked or hand-written client -- is ignored, which leaves the SDK
+    default in place.
+    """
+    from oci import retry
+
+    strategy = getattr(client, "retry_strategy", None)
+    if isinstance(
+        strategy, (retry.NoneRetryStrategy, retry.ExponentialBackoffRetryStrategyBase)
+    ):
+        return strategy
+    return None
+
+
 class OCIAsyncRequestError(RuntimeError):
     """Non-200 response from the async OCI GenAI REST call.
 
@@ -127,8 +146,15 @@ class OCIAsyncClient:
     ``OCI_REQUEST_TIMEOUT`` environment variable) resolves through
     :func:`langchain_oci.common.auth._resolve_timeout` to a
     ``(connect, read)`` pair -- ``(10, 240)`` by default -- and is passed
-    to the native client at construction. On the fallback transport the
-    read timeout bounds each request unless a per-call ``timeout`` is given.
+    to the native client at construction. The fallback transport applies
+    the same pair as separate connect and socket-read limits, with no
+    limit on the total duration, so a stream that keeps delivering chunks
+    is never cut off; a per-call ``timeout`` replaces the read limit.
+
+    Retries follow the sync client too: ``retry_strategy`` is passed to the
+    native client, so ``max_retries`` on the model applies to async calls.
+    The fallback transport, used only with SDKs that lack the native async
+    client, has never retried and ignores it.
     """
 
     def __init__(
@@ -137,6 +163,7 @@ class OCIAsyncClient:
         signer: Any,
         config: Optional[Dict[str, Any]] = None,
         timeout: Optional[Union[int, float, Tuple[int, int]]] = None,
+        retry_strategy: Optional[Any] = None,
     ):
         """Initialize the async client.
 
@@ -150,11 +177,16 @@ class OCIAsyncClient:
                 ``OCI_REQUEST_TIMEOUT`` environment variable, then (10, 240).
                 Pass the sync client's ``base_client.timeout`` so both
                 transports share one setting.
+            retry_strategy: OCI SDK retry strategy for the native async
+                client. Pass the sync client's ``retry_strategy`` (see
+                :func:`sync_client_retry_strategy`) so both retry alike.
+                ``None`` keeps the SDK default.
         """
         self.service_endpoint = service_endpoint.rstrip("/")
         self.signer = signer
         self.config = config or {}
         self.timeout: Tuple[int, int] = _resolve_timeout(timeout)
+        self.retry_strategy = retry_strategy
         self._session: Optional[aiohttp.ClientSession] = None
         self._ensure_signer()
         self._native = self._build_native_client()
@@ -173,13 +205,17 @@ class OCIAsyncClient:
         """Construct the SDK's native async client when available.
 
         Mirrors the arguments the sync client was built with (same config,
-        signer, endpoint and ``(connect, read)`` timeout), so authentication
-        and time budgets behave identically. Any construction failure falls
-        back to the aiohttp transport rather than breaking async support.
+        signer, endpoint, ``(connect, read)`` timeout and retry strategy), so
+        authentication, time budgets and retries behave identically. Any
+        construction failure falls back to the aiohttp transport rather than
+        breaking async support.
         """
         native_cls = _load_native_async_client_cls()
         if native_cls is None:
             return None
+        kwargs: Dict[str, Any] = {}
+        if self.retry_strategy is not None:
+            kwargs["retry_strategy"] = self.retry_strategy
         try:
             return native_cls(
                 dict(self.config),
@@ -187,6 +223,7 @@ class OCIAsyncClient:
                 service_endpoint=self.service_endpoint,
                 skip_deserialization=True,
                 timeout=self.timeout,
+                **kwargs,
             )
         except Exception as e:
             logger.debug(
@@ -260,9 +297,22 @@ class OCIAsyncClient:
         )
         return strategy if strategy is not None else retry.DEFAULT_RETRY_STRATEGY
 
-    def _fallback_timeout(self, timeout: Optional[int]) -> int:
-        """Per-call timeout for the aiohttp transport (read timeout default)."""
-        return int(timeout) if timeout is not None else int(self.timeout[1])
+    def _fallback_timeout(self, timeout: Optional[int]) -> aiohttp.ClientTimeout:
+        """Timeout for one request on the aiohttp transport.
+
+        Maps the ``(connect, read)`` pair the way the SDK's native async
+        client does: the connect limit bounds establishing the connection
+        and the read limit bounds each wait for data. There is no limit on
+        the whole request, so a stream that keeps delivering chunks can run
+        longer than the read timeout. A per-call ``timeout`` replaces the
+        read limit.
+        """
+        connect, read = self.timeout
+        if timeout is not None:
+            read = int(timeout)
+        return aiohttp.ClientTimeout(
+            total=None, connect=connect, sock_connect=connect, sock_read=read
+        )
 
     def _ensure_signer(self) -> None:
         """Ensure we have a signer for request signing."""
@@ -353,7 +403,7 @@ class OCIAsyncClient:
         url: str,
         headers: Dict[str, str],
         json_body: Optional[Dict[str, Any]] = None,
-        timeout: int = 300,
+        timeout: Optional[aiohttp.ClientTimeout] = None,
     ) -> AsyncGenerator[aiohttp.ClientResponse, None]:
         """Make an async HTTP request.
 
@@ -362,13 +412,16 @@ class OCIAsyncClient:
             url: Request URL.
             headers: Request headers (should be signed).
             json_body: Request body as dictionary.
-            timeout: Request timeout in seconds.
+            timeout: aiohttp timeout for this request; defaults to the
+                client's ``(connect, read)`` limits.
 
         Yields:
             aiohttp.ClientResponse object.
         """
         session = await self._get_session()
-        client_timeout = aiohttp.ClientTimeout(total=timeout)
+        client_timeout = (
+            timeout if timeout is not None else self._fallback_timeout(None)
+        )
         async with session.request(
             method,
             url,
@@ -427,8 +480,8 @@ class OCIAsyncClient:
             chat_request_dict: Chat request as dictionary.
             serving_mode_dict: Serving mode as dictionary.
             stream: Whether to stream the response.
-            timeout: Fallback-transport request timeout in seconds; defaults
-                to the client's resolved read timeout.
+            timeout: Fallback-transport read timeout in seconds; defaults to
+                the client's resolved read timeout.
 
         Yields:
             For streaming: SSE event dictionaries.
@@ -477,8 +530,8 @@ class OCIAsyncClient:
             embed_text_details_dict: Serialized EmbedTextDetails (includes
                 compartmentId, servingMode, inputs, ...), as produced by the
                 SDK's ``sanitize_for_serialization``.
-            timeout: Fallback-transport request timeout in seconds; defaults
-                to the client's resolved read timeout.
+            timeout: Fallback-transport read timeout in seconds; defaults to
+                the client's resolved read timeout.
 
         Returns:
             The embed-text response dictionary (``embeddings`` key holds the
@@ -515,8 +568,8 @@ class OCIAsyncClient:
             rerank_text_details_dict: Serialized RerankTextDetails (includes
                 compartmentId, servingMode, input, documents, ...), as
                 produced by the SDK's ``sanitize_for_serialization``.
-            timeout: Fallback-transport request timeout in seconds; defaults
-                to the client's resolved read timeout.
+            timeout: Fallback-transport read timeout in seconds; defaults to
+                the client's resolved read timeout.
 
         Returns:
             The rerank response dictionary (``documentRanks`` key holds the
@@ -555,8 +608,8 @@ class OCIAsyncClient:
                 (includes compartmentId, servingMode, inferenceRequest), as
                 produced by the SDK's ``sanitize_for_serialization``.
             stream: Whether to stream the response.
-            timeout: Fallback-transport request timeout in seconds; defaults
-                to the client's resolved read timeout.
+            timeout: Fallback-transport read timeout in seconds; defaults to
+                the client's resolved read timeout.
 
         Yields:
             For streaming: SSE event dictionaries.

@@ -28,7 +28,10 @@ from langchain_core.outputs import GenerationChunk
 from langchain_core.utils import pre_init
 from pydantic import BaseModel, ConfigDict, Field
 
-from langchain_oci.common.async_support import OCIAsyncClient
+from langchain_oci.common.async_support import (
+    OCIAsyncClient,
+    sync_client_retry_strategy,
+)
 from langchain_oci.common.auth import create_oci_client_kwargs
 from langchain_oci.common.utils import CUSTOM_ENDPOINT_PREFIX, is_sse_sentinel
 from langchain_oci.llms.utils import enforce_stop_tokens
@@ -131,7 +134,13 @@ class OCIGenAIBase(BaseModel, ABC):
     max_retries: Optional[int] = None
     """Maximum number of retries after the first attempt. ``None`` keeps the
     OCI SDK default retry strategy (up to 8 attempts); ``0`` disables retries.
-    Ignored when ``client`` is passed."""
+    Applies to sync and async calls. Ignored when ``client`` is passed.
+
+    This covers the OCI SDK's retries of the same request after a transient
+    failure (throttling, 5xx, connection errors). It does not cover the
+    parameter-compatibility resend: when a model rejects a parameter with a
+    fixable HTTP 400, the request is corrected and sent again, at most twice,
+    whatever ``max_retries`` is."""
 
     max_sequential_tool_calls: int = 8
     """Maximum tool calls before forcing final answer.
@@ -407,6 +416,7 @@ class OCIGenAI(LLM, OCIGenAIBase):
             signer=base_client.signer,
             config=getattr(base_client, "config", {}),
             timeout=getattr(base_client, "timeout", None),
+            retry_strategy=sync_client_retry_strategy(self.client),
         )
 
     async def aclose(self) -> None:

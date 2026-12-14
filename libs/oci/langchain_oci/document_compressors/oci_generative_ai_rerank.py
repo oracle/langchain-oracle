@@ -12,7 +12,10 @@ from langchain_core.documents import BaseDocumentCompressor, Document
 from langchain_core.utils import pre_init
 from pydantic import ConfigDict, Field
 
-from langchain_oci.common.async_support import OCIAsyncClient
+from langchain_oci.common.async_support import (
+    OCIAsyncClient,
+    sync_client_retry_strategy,
+)
 from langchain_oci.common.auth import create_oci_client_kwargs
 from langchain_oci.common.utils import CUSTOM_ENDPOINT_PREFIX
 
@@ -125,6 +128,7 @@ class OCIGenAIRerank(BaseDocumentCompressor):
             signer=base_client.signer,
             config=getattr(base_client, "config", {}),
             timeout=getattr(base_client, "timeout", None),
+            retry_strategy=sync_client_retry_strategy(self.client),
         )
 
     async def aclose(self) -> None:
