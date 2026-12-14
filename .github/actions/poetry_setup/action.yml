@@ -61,7 +61,7 @@ runs:
         # Poetry runs under the system python3, not the matrix Python, so
         # the cache depends on the system Python version rather than on
         # inputs.python-version.
-        key: bin-poetry-${{ runner.os }}-${{ runner.arch }}-${{ inputs.poetry-version }}-syspy${{ steps.system-python.outputs.version }}-v4
+        key: bin-poetry-${{ runner.os }}-${{ runner.arch }}-${{ inputs.poetry-version }}-syspy${{ steps.system-python.outputs.version }}-v5
 
     - name: Refresh shell hashtable and fixup softlinks
       if: steps.cache-bin-poetry.outputs.cache-hit == 'true'
@@ -108,7 +108,10 @@ runs:
       # the cache key above ends in a version suffix to bump when this changes.
       run: |
         pipx install "poetry==$POETRY_VERSION" --python "/usr/bin/python3" --verbose
-        pipx inject poetry "virtualenv<21.16" --verbose
+        # Not `pipx inject`: it leaves a package that is already in the
+        # venv untouched, and virtualenv is there as a Poetry dependency.
+        pipx runpip poetry install "virtualenv<21.16"
+        pipx runpip poetry show virtualenv
 
     - name: Restore pip and poetry cached dependencies
       uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
