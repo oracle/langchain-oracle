@@ -9,6 +9,8 @@ import hashlib
 import inspect
 import json
 import logging
+import math
+from time import monotonic
 from typing import Any, Optional, Union
 
 from langchain_core.caches import RETURN_VAL_TYPE, BaseCache
@@ -21,6 +23,12 @@ from langchain_oracledb._annotations import (
     TableType,
     backfill_table_annotation,
     create_table_with_annotations,
+)
+from langchain_oracledb.vectorstores._vecdb_adapter import (
+    RestTransport,
+    is_sdk_client,
+    rows,
+    storage_id,
 )
 from langchain_oracledb.vectorstores.oraclevs import OracleVS, create_index
 from langchain_oracledb.vectorstores.utils import (
@@ -37,6 +45,9 @@ _LOADS_SUPPORTS_ALLOWED_OBJECTS = (
     "allowed_objects" in inspect.signature(loads).parameters
 )
 _DISTANCE_EPSILON = 1e-12
+_REST_CLEAR_BATCH_SIZE = 100
+_REST_CLEAR_SCAN_ATTEMPTS = 3
+_REST_CLEAR_SCAN_TIMEOUT_SECONDS = 300
 DEFAULT_TABLE_NAME = "langchain_semantic_cache"
 
 
@@ -46,6 +57,11 @@ def _hash_value(value: str) -> str:
 
 def _cache_entry_id(prompt: str, llm_string: str) -> str:
     return _hash_value(f"{prompt}\x00{llm_string}")
+
+
+def _matches_cache_filters(entry: dict[str, Any], filters: dict[str, str]) -> bool:
+    metadata = entry.get("metadata") or {}
+    return all(metadata.get(key) == value for key, value in filters.items())
 
 
 def _dumps_generations(generations: RETURN_VAL_TYPE) -> str:
@@ -125,6 +141,9 @@ class OracleSemanticCache(BaseCache):
     The prompt text is stored as the searchable document text. Cache entries are
     separated by ``llm_string`` via metadata filtering, and updated entries reuse a
     stable hashed id so writes are idempotent.
+
+    Native Oracle connections and pools use ordinary SQL tables. ORDS-configured
+    oracle-vecdb clients use VecDB tables.
     """
 
     PROMPT_HASH = "prompt_hash"
@@ -142,25 +161,34 @@ class OracleSemanticCache(BaseCache):
         create_index_if_missing: bool = False,
         index_params: Optional[dict[str, Any]] = None,
         score_threshold: Optional[float] = None,
+        rest_clear_scan_timeout: float = _REST_CLEAR_SCAN_TIMEOUT_SECONDS,
     ) -> None:
         """Initialize the Oracle semantic cache.
 
         Args:
-            client: ``oracledb.Connection`` or ``oracledb.ConnectionPool``.
+            client: Native Oracle connection/pool or oracle-vecdb REST client.
             embedding: Embedding model used to vectorize prompts.
             table_name: Table used to store semantic cache entries. Defaults to
                 ``langchain_semantic_cache``.
             distance_strategy: Oracle vector distance function to use for lookup.
-            index_name: Optional vector index name to create.
+            index_name: Optional name for a native SQL vector index. VecDB
+                assigns its own index names.
             create_index_if_missing: Whether to create a vector index on init.
             index_params: Optional Oracle vector index parameters.
             score_threshold: Optional maximum distance allowed for a cache hit.
                 Oracle returns distance scores, so lower values are better.
+            rest_clear_scan_timeout: Positive, finite scan budget in seconds for
+                REST clears that page through the cache. Defaults to 300 and
+                covers all page reads and retries. The SDK controls the timeout
+                for each individual request.
         """
         if client is None:
             raise ValueError("client must be provided")
         if score_threshold is not None and score_threshold < 0:
             raise ValueError("score_threshold must be non-negative")
+        rest_clear_scan_timeout = float(rest_clear_scan_timeout)
+        if not math.isfinite(rest_clear_scan_timeout) or rest_clear_scan_timeout <= 0:
+            raise ValueError("rest_clear_scan_timeout must be positive and finite")
 
         _validate_indentifier(table_name)
         if index_name is not None:
@@ -169,6 +197,7 @@ class OracleSemanticCache(BaseCache):
         self._client = client
         self._table_name = table_name
         self._score_threshold = score_threshold
+        self._rest_clear_scan_timeout = rest_clear_scan_timeout
         self._distance_strategy = distance_strategy
         self._vector_store = _SemanticCacheVectorStore(
             client=client,
@@ -176,6 +205,7 @@ class OracleSemanticCache(BaseCache):
             table_name=table_name,
             distance_strategy=distance_strategy,
             mutate_on_duplicate=True,
+            backend="vecdb" if is_sdk_client(client) else "sql",
         )
 
         if create_index_if_missing:
@@ -184,7 +214,10 @@ class OracleSemanticCache(BaseCache):
                 params["idx_name"] = index_name
             if "idx_type" not in params:
                 params["idx_type"] = "HNSW"
-            create_index(client, self._vector_store, params=params)
+            if self._vector_store._vecdb is not None:
+                self._vector_store._vecdb.create_index(params, ensure=True)
+            else:
+                create_index(client, self._vector_store, params=params)
 
     def lookup(self, prompt: str, llm_string: str) -> Optional[RETURN_VAL_TYPE]:
         """Look up the nearest cached response for a prompt and llm configuration."""
@@ -228,10 +261,11 @@ class OracleSemanticCache(BaseCache):
             self.LLM_HASH: _hash_value(llm_string),
             self.RETURN_VAL: _dumps_generations(return_val),
         }
+        entry_id = _cache_entry_id(prompt, llm_string)
         self._vector_store.add_texts(
             [prompt],
             [metadata],
-            ids=[_cache_entry_id(prompt, llm_string)],
+            ids=[entry_id],
         )
 
     def clear(self, **kwargs: Any) -> None:
@@ -240,6 +274,10 @@ class OracleSemanticCache(BaseCache):
         Supported filters:
             - ``prompt``: delete only entries written for the exact prompt
             - ``llm_string``: delete only entries written for the exact llm string
+
+        REST clients look up a single ID when both filters are provided.
+        Other clears page through entries and delete matching IDs in batches.
+        The REST scan uses the instance's ``rest_clear_scan_timeout`` budget.
         """
         prompt = kwargs.pop("prompt", None)
         llm_string = kwargs.pop("llm_string", None)
@@ -247,27 +285,116 @@ class OracleSemanticCache(BaseCache):
             unsupported = ", ".join(sorted(kwargs))
             raise ValueError(f"Unsupported clear filters: {unsupported}")
 
+        vecdb = self._vector_store._vecdb
+        if vecdb is not None and isinstance(vecdb.transport, RestTransport):
+            self._clear_rest(vecdb.transport, vecdb.name, prompt, llm_string)
+            return
+        with _get_connection(self._client) as connection:
+            self._clear(connection, prompt, llm_string)
+
+    def _clear_rest(
+        self, transport: RestTransport, name: str, prompt: Any, llm_string: Any
+    ) -> None:
+        filters = {}
+        if prompt is not None:
+            filters[self.PROMPT_HASH] = _hash_value(prompt)
+        if llm_string is not None:
+            filters[self.LLM_HASH] = _hash_value(llm_string)
+
+        if prompt is not None and llm_string is not None:
+            id_ = storage_id(_cache_entry_id(prompt, llm_string))
+            entries = rows(
+                transport.call(
+                    "list_vectors",
+                    table_name=name,
+                    ids=[id_],
+                    limit=1,
+                    offset=0,
+                ),
+                "vectors",
+            )
+            ids = (
+                [id_]
+                if any(
+                    entry.get("id") == id_ and _matches_cache_filters(entry, filters)
+                    for entry in entries
+                )
+                else []
+            )
+        else:
+            ids = self._scan_rest_cache_ids(transport, name, filters)
+
+        for start in range(0, len(ids), _REST_CLEAR_BATCH_SIZE):
+            transport.call(
+                "delete_vectors",
+                table_name=name,
+                ids=ids[start : start + _REST_CLEAR_BATCH_SIZE],
+            )
+
+    def _scan_rest_cache_ids(
+        self, transport: RestTransport, name: str, filters: dict[str, str]
+    ) -> list[str]:
+        # Keep one overlapping ID to detect offset shifts from concurrent
+        # deletes. Finish the scan before issuing any deletes of our own.
+        deadline = monotonic() + self._rest_clear_scan_timeout
+        for _ in range(_REST_CLEAR_SCAN_ATTEMPTS):
+            ids: list[str] = []
+            scanned = 0
+            previous_id = None
+            while monotonic() < deadline:
+                page = rows(
+                    transport.call(
+                        "list_vectors",
+                        table_name=name,
+                        limit=max(2, _REST_CLEAR_BATCH_SIZE),
+                        offset=max(0, scanned - 1),
+                    ),
+                    "vectors",
+                )
+                if monotonic() >= deadline:
+                    break
+                if previous_id is not None:
+                    if not page or page[0].get("id") != previous_id:
+                        break
+                    page = page[1:]
+                if not page:
+                    return ids
+                for entry in page:
+                    id_ = entry.get("id")
+                    if not isinstance(id_, str) or not id_:
+                        raise ValueError("VecDB cache entry is missing its ID")
+                    if _matches_cache_filters(entry, filters):
+                        ids.append(id_)
+                    previous_id = id_
+                scanned += len(page)
+            if monotonic() >= deadline:
+                raise RuntimeError("REST cache scan timed out; retry clear()")
+        raise RuntimeError("REST cache entries changed during clearing; retry clear()")
+
+    def _clear(self, connection: Any, prompt: Any, llm_string: Any) -> None:
         query = f"DELETE FROM {self._quoted_table_name}"
+        metadata = '"METADATA"'
         bind_vars: dict[str, Any] = {}
         conditions = []
 
         if prompt is not None:
             conditions.append(
-                f"JSON_VALUE(metadata, '$.{self.PROMPT_HASH}') = :prompt_hash"
+                f"JSON_VALUE({metadata}, '$.{self.PROMPT_HASH}') = :prompt_hash"
             )
             bind_vars["prompt_hash"] = _hash_value(prompt)
 
         if llm_string is not None:
-            conditions.append(f"JSON_VALUE(metadata, '$.{self.LLM_HASH}') = :llm_hash")
+            conditions.append(
+                f"JSON_VALUE({metadata}, '$.{self.LLM_HASH}') = :llm_hash"
+            )
             bind_vars["llm_hash"] = _hash_value(llm_string)
 
         if conditions:
             query += " WHERE " + " AND ".join(conditions)
 
-        with _get_connection(self._client) as connection:
-            with connection.cursor() as cursor:
-                cursor.execute(query, bind_vars)
-            connection.commit()
+        with connection.cursor() as cursor:
+            cursor.execute(query, bind_vars)
+        connection.commit()
 
     @staticmethod
     def drop_table(client: Any, table_name: str = DEFAULT_TABLE_NAME) -> None:

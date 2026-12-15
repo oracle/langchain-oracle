@@ -76,7 +76,7 @@ class OracleSummary:
 
             if self.proxy:
                 cursor.execute(
-                    "begin utl_http.set_proxy(:proxy); end;", proxy=self.proxy
+                    "begin sys.utl_http.set_proxy(:proxy); end;", proxy=self.proxy
                 )
                 proxy_was_set = True
 
@@ -91,7 +91,7 @@ class OracleSummary:
                             input clob;
                         begin
                             input := :data;
-                            :summ := dbms_vector_chain.utl_to_summary(
+                            :summ := ctxsys.dbms_vector_chain.utl_to_summary(
                                 input, json(:params));
                         end;""",
                         data=docs,
@@ -114,7 +114,7 @@ class OracleSummary:
                             input clob;
                         begin
                             input := :data;
-                            :summ := dbms_vector_chain.utl_to_summary(
+                            :summ := ctxsys.dbms_vector_chain.utl_to_summary(
                                 input, json(:params));
                         end;""",
                         data=docs.page_content,
@@ -149,7 +149,7 @@ class OracleSummary:
                             summ clob;
                         begin
                             input := :1;
-                            summ := dbms_vector_chain.utl_to_summary(input, 
+                            summ := ctxsys.dbms_vector_chain.utl_to_summary(input,
                                         json(:2));
                             :3 := summ;
                         end;""",
@@ -167,7 +167,7 @@ class OracleSummary:
                 if proxy_was_set:
                     try:
                         cursor.execute(
-                            "begin utl_http.set_proxy(:proxy); end;", proxy=None
+                            "begin sys.utl_http.set_proxy(:proxy); end;", proxy=None
                         )
                     except Exception:
                         logger.exception(
@@ -179,7 +179,7 @@ class OracleSummary:
                 if proxy_was_set:
                     try:
                         cursor.execute(
-                            "begin utl_http.set_proxy(:proxy); end;", proxy=None
+                            "begin sys.utl_http.set_proxy(:proxy); end;", proxy=None
                         )
                     except Exception:
                         logger.warning(

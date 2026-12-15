@@ -161,8 +161,8 @@ class OracleDocReader:
                     input blob;
                 begin
                     input := :blob;
-                    :mdata := dbms_vector_chain.utl_to_text(input, json(:pref));
-                    :text := dbms_vector_chain.utl_to_text(input);
+                    :mdata := ctxsys.dbms_vector_chain.utl_to_text(input, json(:pref));
+                    :text := ctxsys.dbms_vector_chain.utl_to_text(input);
                 end;""",
                 blob=data,
                 pref=json.dumps(params),
@@ -320,9 +320,10 @@ class OracleDocLoader(BaseLoader):
                         self.mdata_cols_sql = self.mdata_cols_sql + ", t." + col
 
                     sql = (
-                        "select dbms_vector_chain.utl_to_text(t."
+                        "select ctxsys.dbms_vector_chain.utl_to_text(t."
                         + quoted_colname
-                        + ", json(:m_params)) mdata, dbms_vector_chain.utl_to_text(t."
+                        + ", json(:m_params)) mdata, "
+                        "ctxsys.dbms_vector_chain.utl_to_text(t."
                         + quoted_colname
                         + ") text"
                         + self.mdata_cols_sql
@@ -428,6 +429,7 @@ class OracleTextSplitter(TextSplitter):
         """Split incoming text and return chunks."""
 
         splits = []
+        cursor = None
 
         try:
             # returns strings or bytes instead of a locator
@@ -436,10 +438,17 @@ class OracleTextSplitter(TextSplitter):
             cursor = self.conn.cursor()
 
             cursor.setinputsizes(content=oracledb.CLOB)
+            # Use a locator beyond the SQL string limit: binding a large Python
+            # string directly can still take the VARCHAR2 conversion path.
+            content = (
+                self.conn.createlob(oracledb.DB_TYPE_CLOB, text)
+                if len(text.encode("utf-8")) > 32767
+                else text
+            )
             cursor.execute(
                 "select t.column_value from "
-                + "dbms_vector_chain.utl_to_chunks(:content, json(:params)) t",
-                content=text,
+                + "ctxsys.dbms_vector_chain.utl_to_chunks(:content, json(:params)) t",
+                content=content,
                 params=self._json.dumps(self.params),
             )
 
@@ -456,3 +465,9 @@ class OracleTextSplitter(TextSplitter):
             logger.info(f"An exception occurred :: {ex}")
             traceback.print_exc()
             raise
+        finally:
+            if cursor is not None:
+                try:
+                    cursor.close()
+                except Exception:
+                    logger.exception("Failed to close Oracle text splitter cursor")

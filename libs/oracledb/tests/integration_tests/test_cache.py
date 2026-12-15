@@ -12,8 +12,12 @@ from langchain_core.embeddings import DeterministicFakeEmbedding
 from langchain_core.outputs import Generation
 from langchain_tests.integration_tests import SyncCacheTestSuite
 
-from langchain_oracledb.cache import OracleSemanticCache, _cache_entry_id, _hash_value
-from langchain_oracledb.vectorstores.utils import _index_exists, _quote_indentifier
+from langchain_oracledb.cache import OracleSemanticCache, _hash_value
+
+from .vectorstores._backend_fixtures import (
+    native_config,
+    require_native_vecdb_capability,
+)
 
 username = os.environ.get("VECDB_USER")
 password = os.environ.get("VECDB_PASS")
@@ -40,9 +44,13 @@ def connection() -> Generator[oracledb.Connection, None, None]:
             pass
 
 
-@pytest.fixture(scope="function")
-def cache_table_name() -> Generator[str, None, None]:
-    yield f"SEM_CACHE_{uuid.uuid4().hex[:8].upper()}"
+@pytest.fixture
+def cache_table_name(connection) -> Generator[str, None, None]:
+    name = f"SEM_CACHE_{uuid.uuid4().hex[:8].upper()}"
+    try:
+        yield name
+    finally:
+        OracleSemanticCache.drop_table(connection, name)
 
 
 class TestOracleSemanticCacheStandard(SyncCacheTestSuite):
@@ -155,22 +163,9 @@ def test_semantic_cache_clear_supports_prompt_filter(
 
         cache.clear(prompt="prompt one")
 
-        with connection.cursor() as cursor:
-            cursor.execute(
-                f"SELECT COUNT(*) FROM {_quote_indentifier(cache_table_name)} "
-                "WHERE JSON_VALUE(metadata, '$.prompt_hash') = :prompt_hash",
-                prompt_hash=_hash_value("prompt one"),
-            )
-            removed_count = cursor.fetchone()[0]
-            cursor.execute(
-                f"SELECT COUNT(*) FROM {_quote_indentifier(cache_table_name)} "
-                "WHERE JSON_VALUE(metadata, '$.prompt_hash') = :prompt_hash",
-                prompt_hash=_hash_value("prompt two"),
-            )
-            remaining_count = cursor.fetchone()[0]
-
-        assert removed_count == 0
-        assert remaining_count == 1
+        remaining = cache._vector_store.similarity_search("prompt two", k=10)
+        assert [document.page_content for document in remaining] == ["prompt two"]
+        assert remaining[0].metadata[cache.PROMPT_HASH] == _hash_value("prompt two")
     finally:
         OracleSemanticCache.drop_table(connection, cache_table_name)
 
@@ -194,7 +189,7 @@ def test_semantic_cache_lookup_returns_none_for_non_string_return_val(
                     cache.RETURN_VAL: ["not", "a", "string"],
                 }
             ],
-            ids=[_cache_entry_id("prompt one", "model-a")],
+            ids=["invalid-return-val"],
         )
 
         assert cache.lookup("prompt one", "model-a") is None
@@ -218,23 +213,40 @@ def test_semantic_cache_clear_rejects_unsupported_filters(
         OracleSemanticCache.drop_table(connection, cache_table_name)
 
 
-def test_semantic_cache_can_create_vector_index_on_init(
-    connection: oracledb.Connection, cache_table_name: str
+@pytest.mark.parametrize("pooled", [False, True], ids=["connection", "pool"])
+@pytest.mark.parametrize("require_vecdb", [False, True], ids=["sql", "vecdb-capable"])
+def test_semantic_cache_creates_sql_table_with_named_index(
+    connection: oracledb.Connection,
+    cache_table_name: str,
+    pooled: bool,
+    require_vecdb: bool,
 ) -> None:
-    index_name = f"IDX_{cache_table_name}"
-    OracleSemanticCache(
-        client=connection,
-        embedding=DeterministicFakeEmbedding(size=6),
-        table_name=cache_table_name,
-        create_index_if_missing=True,
-        index_name=index_name,
-    )
-
+    config = native_config()
+    if require_vecdb:
+        require_native_vecdb_capability(config)
+    index_name = "CACHE_IX_" + cache_table_name.rsplit("_", 1)[1]
+    pool = oracledb.create_pool(min=1, max=2, increment=1, **config) if pooled else None
     try:
-        assert _index_exists(
-            connection,
-            _quote_indentifier(index_name),
-            cache_table_name,
+        cache = OracleSemanticCache(
+            client=pool if pooled else connection,
+            embedding=DeterministicFakeEmbedding(size=6),
+            table_name=cache_table_name,
+            create_index_if_missing=True,
+            index_name=index_name,
         )
+        assert cache._vector_store.backend == "sql"
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT column_name FROM user_tab_columns WHERE table_name = :name",
+                name=cache_table_name,
+            )
+            assert {row[0] for row in cursor} == {"ID", "TEXT", "METADATA", "EMBEDDING"}
+            cursor.execute(
+                "SELECT index_name FROM user_indexes "
+                "WHERE table_name = :name AND index_type = 'VECTOR'",
+                name=cache_table_name,
+            )
+            assert cursor.fetchall() == [(index_name,)]
     finally:
-        OracleSemanticCache.drop_table(connection, cache_table_name)
+        if pool is not None:
+            pool.close()

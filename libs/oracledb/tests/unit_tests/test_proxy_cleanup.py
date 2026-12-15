@@ -25,7 +25,7 @@ def _proxy_bind_values(cursor: MagicMock) -> list[str | None]:
     return [
         call.kwargs.get("proxy")
         for call in cursor.execute.call_args_list
-        if "utl_http.set_proxy" in call.args[0]
+        if "sys.utl_http.set_proxy" in call.args[0]
     ]
 
 
@@ -300,7 +300,7 @@ async def test_oraclevs_aadd_texts_clears_session_proxy_after_failure() -> None:
     proxy_values = [
         call.kwargs.get("proxy")
         for call in cursor.execute.await_args_list
-        if "utl_http.set_proxy" in call.args[0]
+        if "sys.utl_http.set_proxy" in call.args[0]
     ]
     assert proxy_values == [PROXY, None]
 
@@ -343,7 +343,7 @@ async def test_oraclevs_aadd_texts_warns_if_success_cleanup_fails(
     proxy_values = [
         call.kwargs.get("proxy")
         for call in cursor.execute.await_args_list
-        if "utl_http.set_proxy" in call.args[0]
+        if "sys.utl_http.set_proxy" in call.args[0]
     ]
     assert proxy_values == [PROXY, None]
     assert (
@@ -384,6 +384,6 @@ async def test_aadd_texts_keeps_original_error_on_cleanup_failure() -> None:
     proxy_values = [
         call.kwargs.get("proxy")
         for call in cursor.execute.await_args_list
-        if "utl_http.set_proxy" in call.args[0]
+        if "sys.utl_http.set_proxy" in call.args[0]
     ]
     assert proxy_values == [PROXY, None]

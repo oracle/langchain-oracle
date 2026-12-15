@@ -62,6 +62,8 @@ if TYPE_CHECKING:
         ConnectionPool,
     )
 
+from ..vectorstores.utils import _generate_accum_query as _generate_accum_query
+
 logger = logging.getLogger(__name__)
 
 _SIMPLE_IDENTIFIER_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_$#]*$")
@@ -181,6 +183,10 @@ def create_text_index(
 ) -> None:
     """Create an Oracle Text SEARCH INDEX if it does not already exist.
 
+    For VecDB, the metadata guide index is replaced with a text-enabled JSON
+    index while retaining its name, callback, and synchronization settings. An
+    existing text or hybrid index is reused.
+
     Exactly one of vector_store or table_name must be provided.
     - If vector_store is given, column_name must be "text".
     - If table_name is given, column_name is required and used as-is (unquoted).
@@ -199,6 +205,8 @@ def create_text_index(
     ddl, resolved_table = _get_text_index_ddl(
         idx_name, vector_store, table_name, column_name
     )
+    if vector_store is not None and vector_store._vecdb is not None:
+        return vector_store._vecdb.create_text_index(idx_name)
 
     with _get_connection(client) as connection:
         if not _index_exists(connection, idx_name, resolved_table):
@@ -235,6 +243,8 @@ async def acreate_text_index(
     ddl, resolved_table = _get_text_index_ddl(
         idx_name, vector_store, table_name, column_name
     )
+    if vector_store is not None and vector_store._vecdb is not None:
+        return await vector_store._vecdb.acreate_text_index(idx_name)
 
     async with _aget_connection(client) as connection:
         if not await _aindex_exists(connection, idx_name, resolved_table):
@@ -243,24 +253,6 @@ async def acreate_text_index(
                 logger.info(f"Index {idx_name} created successfully...")
         else:
             logger.info(f"Index {idx_name} already exists...")
-
-
-def _generate_accum_query(query: str, fuzzy: Optional[bool] = False) -> str:
-    """Tokenize query on non-word boundaries and join with Oracle Text ACCUM.
-
-    Behavior:
-    - Splits on non-word characters, discarding empty tokens.
-    - When fuzzy is False: each token is quoted: "token".
-    - When fuzzy is True: wraps each token as FUZZY("token").
-    - Joins tokens with ' ACCUM '.
-
-    Examples:
-    'refund policy' -> '"refund" ACCUM "policy"'
-    fuzzy=True -> 'fuzzy("refund") ACCUM fuzzy("policy")'
-    """
-    words = re.split(r"\W+", query)
-    words = [f'"{word}"' if not fuzzy else f'fuzzy("{word}")' for word in words if word]
-    return " ACCUM ".join(words)
 
 
 class OracleTextSearchRetriever(BaseRetriever):
@@ -328,7 +320,12 @@ class OracleTextSearchRetriever(BaseRetriever):
     return_scores: Optional[bool] = False
     """If True, include Oracle Text SCORE(1) under metadata['score']."""  # noqa: E501
     returned_columns: Optional[list[str]] = None
-    """Additional columns to fetch and include in metadata."""
+    """Additional columns to include in metadata.
+
+    With OracleVS, the METADATA column supplies the document ID and application
+    metadata and is selected by default. Use [] for text only. Scores are
+    controlled separately by return_scores.
+    """
     operator_search: Optional[bool] = False
     """
     Interpret the input as an Oracle Text CONTAINS expression.
@@ -435,6 +432,22 @@ class OracleTextSearchRetriever(BaseRetriever):
 
         return docs
 
+    def _project_vecdb_documents(self, docs: list[Document]) -> list[Document]:
+        if any(
+            _result_key(column) == "metadata"
+            for column in (self.returned_columns or [])
+        ):
+            return docs
+
+        projected = []
+        for doc in docs:
+            score = doc.metadata.get("score")
+            metadata = (
+                {"score": score} if self.return_scores and score is not None else {}
+            )
+            projected.append(Document(page_content=doc.page_content, metadata=metadata))
+        return projected
+
     def _get_relevant_documents(self, query: str, **kwargs: Any) -> List[Document]:
         """Execute a synchronous Oracle Text CONTAINS search.
 
@@ -458,6 +471,12 @@ class OracleTextSearchRetriever(BaseRetriever):
             kwargs["k"] if kwargs.get("k") is not None else (self.k or 4),
             "k",
         )
+
+        if self.vector_store is not None and self.vector_store._vecdb is not None:
+            docs = self.vector_store._vecdb.text_search(
+                query, row_limit, self.return_scores
+            )
+            return self._project_vecdb_documents(docs)
 
         # Build select column list: primary column + optional returned columns
         self.column_name = cast(str, self.column_name)
@@ -519,6 +538,12 @@ class OracleTextSearchRetriever(BaseRetriever):
             kwargs["k"] if kwargs.get("k") is not None else (self.k or 4),
             "k",
         )
+
+        if self.vector_store is not None and self.vector_store._vecdb is not None:
+            docs = await self.vector_store._vecdb.atext_search(
+                query, row_limit, self.return_scores
+            )
+            return self._project_vecdb_documents(docs)
 
         self.column_name = cast(str, self.column_name)
         select_cols = [self.column_name]
