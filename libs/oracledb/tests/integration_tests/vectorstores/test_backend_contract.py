@@ -50,8 +50,10 @@ async def test_native_public_name_round_trip(
                 name=name,
             )
             table = cursor.fetchone()
+            # Oracle Text can add MVIs in the background after the upsert.
             cursor.execute(
                 "SELECT index_name FROM user_indexes WHERE table_name=:name "
+                "AND index_type <> 'FUNCTION-BASED MVI' "
                 "ORDER BY index_name",
                 name=name,
             )
