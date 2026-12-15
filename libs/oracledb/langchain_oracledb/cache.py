@@ -338,7 +338,7 @@ class OracleSemanticCache(BaseCache):
         # deletes. Finish the scan before issuing any deletes of our own.
         deadline = monotonic() + self._rest_clear_scan_timeout
         for _ in range(_REST_CLEAR_SCAN_ATTEMPTS):
-            ids = []
+            ids: list[str] = []
             scanned = 0
             previous_id = None
             while monotonic() < deadline:

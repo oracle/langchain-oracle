@@ -1174,7 +1174,6 @@ def test_native_pool_initialization_does_not_acquire_a_second_connection():
 
 
 def test_migration_refreshes_version_after_pool_database_upgrade():
-
     connection = MagicMock(version="23.26.4", transaction_in_progress=False)
     cursor = connection.cursor.return_value.__enter__.return_value
     cursor.fetchall.return_value = [(column,) for column in CURRENT_COLUMNS]
