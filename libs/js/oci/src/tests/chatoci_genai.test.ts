@@ -546,7 +546,7 @@ test("OCI GenAI chat accepts text-only content blocks", () => {
   });
 });
 
-test("OCI GenAI chat rejects mixed text and multimodal content blocks", () => {
+test("OCI GenAI Cohere rejects mixed text and multimodal content blocks", () => {
   const message = new LangChainHumanMessage({
     content: [
       { type: "text", text: "describe this image" },
@@ -558,7 +558,7 @@ test("OCI GenAI chat rejects mixed text and multimodal content blocks", () => {
     "Unsupported message content"
   );
   expect(() =>
-    new OciGenAiGenericChat(createParams)._prepareRequest([message], {}, false)
+    new OciGenAiCohereChat(createParams)._prepareRequest([message], {}, false)
   ).toThrow("Unsupported message content");
 });
 
@@ -757,11 +757,10 @@ const invalidMessages = [
     new LangChainHumanMessage(lastHumanMessage),
   ],
   [
-    new LangChainSystemMessage({
+    new LangChainHumanMessage({
       content: [
         {
-          type: "image_url",
-          image_url: "data:image/pgn;base64,blah",
+          type: "unknown_type",
         },
       ],
     }),
@@ -843,7 +842,7 @@ test("OCI GenAI chat create invalid request messages", async () => {
       }
       expect(() =>
         chatClass._prepareRequest(invalidMessages[2], callOptions, true)
-      ).toThrow("Unsupported message content");
+      ).toThrow(/Unsupported message content|Unsupported content type/);
     }
   );
 });

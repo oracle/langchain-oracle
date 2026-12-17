@@ -1,11 +1,11 @@
-import {
+import type {
   AIMessageChunk,
   BaseMessage,
   ToolMessage as LangChainToolMessage,
 } from "@langchain/core/messages";
-import {
+import type {
   LangSmithParams,
-  type BindToolsInput,
+  BindToolsInput,
 } from "@langchain/core/language_models/chat_models";
 import type {
   BaseLanguageModelInput,
@@ -39,7 +39,10 @@ import type { OciGenAiModelCallOptions } from "./types.js";
 
 const {
   AssistantMessage,
+  AudioContent,
+  DocumentContent,
   GenericChatRequest,
+  ImageContent,
   SystemMessage,
   TextContent,
   ToolChoiceAuto,
@@ -48,6 +51,7 @@ const {
   ToolChoiceRequired,
   ToolMessage,
   UserMessage,
+  VideoContent,
 } = models;
 type GenericChatRequest = models.GenericChatRequest;
 type GenericChatResponse = models.GenericChatResponse;
@@ -302,7 +306,7 @@ export class OciGenAiGenericChat extends OciGenAiBaseChat<GenericCallOptions> {
         }
       }
 
-      return this._convertBaseMessageToGenericMessage(message);
+      return OciGenAiGenericChat._convertBaseMessageToGenericMessage(message);
     });
   }
 
@@ -310,26 +314,40 @@ export class OciGenAiGenericChat extends OciGenAiBaseChat<GenericCallOptions> {
     baseMessage: BaseMessage
   ): Message {
     const messageType: string = baseMessage.getType();
-    const text = OciGenAiBaseChat._contentToText(baseMessage.content);
+
+    // An assistant message may contain tool calls without any text or media
+    // content. Retrieve the optional tool_calls property to handle this case.
+    const toolCalls = (baseMessage as { tool_calls?: unknown[] }).tool_calls;
+    const content =
+      messageType === "ai" &&
+      Array.isArray(baseMessage.content) &&
+      baseMessage.content.length === 0 &&
+      Array.isArray(toolCalls) &&
+      toolCalls.length > 0
+        ? []
+        : OciGenAiGenericChat._convertContent(baseMessage.content);
 
     switch (messageType) {
       case "ai":
-        return OciGenAiGenericChat._createAssistantMessage(baseMessage, text);
+        return OciGenAiGenericChat._createAssistantMessage(
+          baseMessage,
+          content
+        );
 
       case "tool": {
         const toolMessage = baseMessage as LangChainToolMessage;
         return <ToolMessage>{
           role: ToolMessage.role,
           toolCallId: toolMessage.tool_call_id,
-          content: OciGenAiGenericChat._createTextContent(text),
+          content,
         };
       }
 
       case "system":
-        return OciGenAiGenericChat._createMessage(SystemMessage.role, text);
+        return { role: SystemMessage.role, content };
 
       case "human":
-        return OciGenAiGenericChat._createMessage(UserMessage.role, text);
+        return { role: UserMessage.role, content };
 
       default:
         throw new Error(`Message type '${messageType}' is not supported`);
@@ -338,7 +356,7 @@ export class OciGenAiGenericChat extends OciGenAiBaseChat<GenericCallOptions> {
 
   static _createAssistantMessage(
     baseMessage: BaseMessage,
-    text: string
+    content: models.ChatContent[]
   ): Message {
     const toolCalls =
       (
@@ -354,16 +372,19 @@ export class OciGenAiGenericChat extends OciGenAiBaseChat<GenericCallOptions> {
         );
       }
     }
-    const content =
-      text || toolCalls.length === 0
-        ? { content: OciGenAiGenericChat._createTextContent(text) }
+
+    // Omit empty content for assistant messages containing only tool calls.
+    // Preserve non-empty text and media content for conversation round trips.
+    const messageContent =
+      content.some(
+        (part) => part.type !== TextContent.type || (part as TextContent).text
+      ) || toolCalls.length === 0
+        ? { content }
         : {};
 
     return {
       role: AssistantMessage.role,
-      // OCI Generic supports assistant content alongside tool calls. Retain
-      // non-empty text so an agent history round trip does not lose it.
-      ...content,
+      ...messageContent,
       ...(toolCalls.length > 0
         ? {
             toolCalls: toolCalls.map((toolCall) => ({
@@ -377,13 +398,6 @@ export class OciGenAiGenericChat extends OciGenAiBaseChat<GenericCallOptions> {
     } as Message;
   }
 
-  static _createMessage(role: string, text: string): Message {
-    return {
-      role,
-      content: OciGenAiGenericChat._createTextContent(text),
-    };
-  }
-
   static _createTextContent(text: string): TextContent[] {
     return [
       {
@@ -393,13 +407,191 @@ export class OciGenAiGenericChat extends OciGenAiBaseChat<GenericCallOptions> {
     ];
   }
 
+  /** Convert LangChain multimodal blocks to OCI Generic chat content. */
+  static _convertContent(
+    content: BaseMessage["content"]
+  ): models.ChatContent[] {
+    if (typeof content === "string") {
+      return OciGenAiGenericChat._createTextContent(content);
+    }
+    if (!Array.isArray(content) || content.length === 0) {
+      throw new Error("Unsupported message content");
+    }
+
+    // Preserve the existing single-part representation for text-only turns.
+    if (
+      content.every(
+        (item) =>
+          typeof item === "object" &&
+          item !== null &&
+          item.type === "text" &&
+          typeof item.text === "string"
+      )
+    ) {
+      return OciGenAiGenericChat._createTextContent(
+        content.map((item) => (item as { text: string }).text).join("")
+      );
+    }
+
+    return content.map((item) => {
+      if (typeof item === "string") {
+        return { type: TextContent.type, text: item };
+      }
+      if (!item || typeof item !== "object" || typeof item.type !== "string") {
+        throw new Error("Unsupported message content");
+      }
+      const block = item as Record<string, unknown>;
+      const type = block.type as string;
+      if (type === "text") {
+        if (typeof block.text !== "string") {
+          throw new Error("Text content must have a string 'text' field");
+        }
+        return { type: TextContent.type, text: block.text };
+      }
+
+      return OciGenAiGenericChat._convertMediaContent(block);
+    });
+  }
+
+  /**
+   * Converts a LangChain media block into OCI Generic chat content.
+   * Normalizes different media representations, including remote URLs,
+   * base64 strings, and binary buffers, into the corresponding OCI image,
+   * document, video, or audio content format.
+   */
+  static _convertMediaContent(
+    block: Record<string, unknown>
+  ):
+    | models.ImageContent
+    | models.DocumentContent
+    | models.VideoContent
+    | models.AudioContent {
+    const type = block.type as string;
+    let kind: "image" | "document" | "video" | "audio";
+    if (type === "media") {
+      const mime = block.mime_type ?? block.mimeType;
+      if (typeof mime !== "string" || !mime) {
+        throw new Error("Media content must have a MIME type");
+      }
+      if (mime.startsWith("image/")) {
+        kind = "image";
+      } else if (mime.startsWith("video/")) {
+        kind = "video";
+      } else if (mime.startsWith("audio/")) {
+        kind = "audio";
+      } else if (mime === "application/pdf") {
+        kind = "document";
+      } else {
+        throw new Error(`Unsupported mime_type for media: ${mime}`);
+      }
+    } else if (["image", "image_url"].includes(type)) {
+      kind = "image";
+    } else if (["document", "document_url", "file"].includes(type)) {
+      kind = "document";
+    } else if (["video", "video_url"].includes(type)) {
+      kind = "video";
+    } else if (["audio", "audio_url"].includes(type)) {
+      kind = "audio";
+    } else {
+      throw new Error(`Unsupported content type: ${type}`);
+    }
+
+    // Support nested media representations such as image_url, document_url,
+    // and OpenAI-compatible file blocks, in addition to top-level fields.
+    const nested =
+      block[`${kind}_url`] ??
+      block[kind] ??
+      (kind === "document" ? block.file : undefined);
+    const nestedBlock =
+      nested && typeof nested === "object"
+        ? (nested as Record<string, unknown>)
+        : undefined;
+
+    // Accept only automatic detail settings rather than silently ignoring
+    // unsupported detail levels supplied at either location.
+    for (const detail of [block.detail, nestedBlock?.detail]) {
+      if (detail !== undefined && detail !== "auto" && detail !== "AUTO") {
+        throw new Error(`Unsupported OCI ${kind} detail '${String(detail)}'`);
+      }
+    }
+
+    // Generic media blocks represent inline data. For other media types,
+    // prefer a nested URL when available, falling back to the top-level URL.
+    let url: unknown = type === "media" ? undefined : block.url;
+    if (type !== "media") {
+      if (typeof nested === "string") {
+        url = nested;
+      } else if (nestedBlock) {
+        url = nestedBlock.url ?? url;
+      }
+    }
+
+    // Support standard base64 blocks, legacy data blocks, and
+    // OpenAI-compatible file_data representations.
+    const mediaData =
+      block.base64 ??
+      block.data ??
+      (type === "file" ? nestedBlock?.file_data : undefined);
+    if (
+      url === undefined &&
+      (typeof mediaData === "string" || ArrayBuffer.isView(mediaData))
+    ) {
+      const mime =
+        block.mime_type ??
+        block.mimeType ??
+        nestedBlock?.mime_type ??
+        nestedBlock?.mimeType;
+
+      // Encode only the bytes belonging to the supplied view, not the
+      // entire underlying ArrayBuffer, to correctly handle sliced buffers.
+      const data =
+        typeof mediaData === "string"
+          ? mediaData
+          : Buffer.from(
+              mediaData.buffer,
+              mediaData.byteOffset,
+              mediaData.byteLength
+            ).toString("base64");
+
+      // Raw base64 data requires a MIME type; existing data URLs already
+      // carry their media type and do not require it separately.
+      if (
+        !data ||
+        (!data.startsWith("data:") && (typeof mime !== "string" || !mime))
+      ) {
+        throw new Error(
+          `${type} content must have non-empty data and a MIME type`
+        );
+      }
+      // Preserve existing data URLs to avoid adding the prefix twice.
+      url = data.startsWith("data:") ? data : `data:${mime};base64,${data}`;
+    }
+    if (typeof url !== "string" || !url) {
+      throw new Error(`${type} content must have a non-empty URL`);
+    }
+    switch (kind) {
+      case "image":
+        return { type: ImageContent.type, imageUrl: { url } };
+      case "document":
+        return { type: DocumentContent.type, documentUrl: { url } };
+      case "video":
+        return { type: VideoContent.type, videoUrl: { url } };
+      case "audio":
+        return { type: AudioContent.type, audioUrl: { url } };
+      default:
+        throw new Error(`Unsupported content type: ${type}`);
+    }
+  }
+
   static _isGenericResponse(
     response: unknown
   ): response is GenericChatResponse {
     return (
       response !== null &&
       typeof response === "object" &&
-      this._isValidChoicesArray((<GenericChatResponse>response).choices) &&
+      OciGenAiGenericChat._isValidChoicesArray(
+        (<GenericChatResponse>response).choices
+      ) &&
       OciGenAiGenericChat._isValidOptionalUsage(
         (response as { usage?: unknown }).usage
       )

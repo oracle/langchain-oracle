@@ -1,8 +1,8 @@
 # OCI Generative AI integration roadmap
 
-This package currently provides text-chat `invoke()` and `stream()` support
-for OCI Generative AI. The following work is intentionally tracked as
-follow-up scope rather than a prerequisite for the initial release.
+This package provides `invoke()` and `stream()` support for OCI Generative AI,
+including multimodal input for Generic chat. The following work is tracked as
+follow-up scope.
 
 ## Priority follow-ups
 
@@ -13,7 +13,10 @@ follow-up scope rather than a prerequisite for the initial release.
   tool calls and `ToolMessage`; Cohere V1 needs a dedicated adapter because its
   tool calls have no provider-generated call IDs and its request shape separates
   the current human message from tool results.
-- [ ] Support multimodal message content where the OCI model/API supports it.
+- [ ] Support generated image, audio, video, and other non-text response content
+  as structured LangChain message blocks in `invoke()` and `stream()`, where
+  supported by the OCI model and API. Define handling for mixed text/media
+  output and streamed media, and add unit and authenticated integration tests.
 - [ ] Extend `OciGenAiEmbeddings` from its text-only MVP to OCI Embed v4
   multimodal `embedContents` inputs and embedding-type output variants.
 - [ ] Add OCI Cohere V2 API support. `OciGenAiCohereChat` currently uses the
@@ -28,6 +31,8 @@ follow-up scope rather than a prerequisite for the initial release.
 
 ## Completed reliability baseline
 
+- [x] Support Generic multimodal input for `invoke()` and `stream()` where the
+  selected OCI model/API accepts the media.
 - [x] Use `BaseChatModel` and return `ChatResult`/`AIMessage` values with OCI
   usage and response metadata.
 - [x] Support Generic tool binding, tool-call responses, and `ToolMessage`
