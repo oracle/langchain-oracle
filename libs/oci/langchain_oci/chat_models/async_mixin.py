@@ -23,6 +23,7 @@ from langchain_oci.common.async_support import (
     OCIAsyncClient,
     OCIAsyncRequestError,
     sync_client_retry_strategy,
+    sync_client_timeout,
 )
 from langchain_oci.common.param_compat import (
     PARAM_RETRY_ATTEMPTS,
@@ -51,7 +52,7 @@ class ChatOCIGenAIAsyncMixin:
             service_endpoint=self.service_endpoint,  # type: ignore[attr-defined]
             signer=base_client.signer,
             config=getattr(base_client, "config", {}),
-            timeout=getattr(base_client, "timeout", None),
+            timeout=sync_client_timeout(self.client),  # type: ignore[attr-defined]
             retry_strategy=sync_client_retry_strategy(
                 self.client  # type: ignore[attr-defined]
             ),

@@ -31,6 +31,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from langchain_oci.common.async_support import (
     OCIAsyncClient,
     sync_client_retry_strategy,
+    sync_client_timeout,
 )
 from langchain_oci.common.auth import create_oci_client_kwargs
 from langchain_oci.common.utils import CUSTOM_ENDPOINT_PREFIX, is_sse_sentinel
@@ -125,10 +126,13 @@ class OCIGenAIBase(BaseModel, ABC):
     is_stream: bool = False
     """Whether to stream back partial progress"""
 
-    timeout: Optional[Union[int, float, Tuple[int, int]]] = None
+    timeout: Optional[
+        Union[int, float, Tuple[Union[int, float], Union[int, float]]]
+    ] = None
     """Request timeout in seconds: a read timeout, or a
-    ``(connect_timeout, read_timeout)`` tuple. Defaults to ``(10, 240)``, or to
-    the ``OCI_REQUEST_TIMEOUT`` environment variable when it is set.
+    ``(connect_timeout, read_timeout)`` tuple. Fractions of a second are kept
+    (``0.5`` is half a second). Defaults to ``(10, 240)``, or to the
+    ``OCI_REQUEST_TIMEOUT`` environment variable when it is set.
     Ignored when ``client`` is passed."""
 
     max_retries: Optional[int] = None
@@ -415,7 +419,7 @@ class OCIGenAI(LLM, OCIGenAIBase):
             service_endpoint=self.service_endpoint,  # type: ignore[arg-type]
             signer=base_client.signer,
             config=getattr(base_client, "config", {}),
-            timeout=getattr(base_client, "timeout", None),
+            timeout=sync_client_timeout(self.client),
             retry_strategy=sync_client_retry_strategy(self.client),
         )
 

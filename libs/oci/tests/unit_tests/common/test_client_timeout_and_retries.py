@@ -83,6 +83,38 @@ class TestCreateClientKwargs:
     def test_connect_and_read_timeout_tuple(self) -> None:
         assert _client_kwargs(timeout=(5, 60))["timeout"] == (5, 60)
 
+    @pytest.mark.parametrize(
+        ("timeout", "expected"),
+        [(0.5, (10, 0.5)), (2.5, (10, 2.5)), ((0.25, 1.5), (0.25, 1.5))],
+    )
+    def test_fractional_seconds_are_kept(self, timeout: Any, expected: Any) -> None:
+        """urllib3 accepts a 0.5s read timeout; it must not become 0."""
+        assert _client_kwargs(timeout=timeout)["timeout"] == expected
+
+    def test_env_timeout_keeps_fractional_seconds(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("OCI_REQUEST_TIMEOUT", "0.5")
+        assert _client_kwargs()["timeout"] == (10, 0.5)
+        monkeypatch.setenv("OCI_REQUEST_TIMEOUT", "90")
+        assert _client_kwargs()["timeout"] == (10, 90)
+
+    @pytest.mark.parametrize("timeout", [0, -1, 0.0, (0, 60), (10, -0.5), "30", True])
+    def test_rejects_non_positive_and_non_numeric_timeouts(self, timeout: Any) -> None:
+        with pytest.raises(ValueError, match="timeout"):
+            _client_kwargs(timeout=timeout)
+
+    def test_rejects_a_timeout_tuple_of_the_wrong_size(self) -> None:
+        with pytest.raises(ValueError, match="connect_timeout, read_timeout"):
+            _client_kwargs(timeout=(10, 20, 30))
+
+    def test_rejects_a_non_numeric_env_timeout(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("OCI_REQUEST_TIMEOUT", "soon")
+        with pytest.raises(ValueError, match="OCI_REQUEST_TIMEOUT"):
+            _client_kwargs()
+
 
 class TestChatModelConstructor:
     def _build(self, **kwargs: Any) -> Dict[str, Any]:
@@ -103,6 +135,15 @@ class TestChatModelConstructor:
 
         assert client_kwargs["timeout"] == (10, 45)
         assert _max_attempts(client_kwargs["retry_strategy"]) == 2
+
+    def test_subsecond_timeout_reaches_the_client(self) -> None:
+        client_kwargs = self._build(timeout=0.5)
+
+        assert client_kwargs["timeout"] == (10, 0.5)
+
+    def test_zero_timeout_is_rejected(self) -> None:
+        with pytest.raises(ValueError, match="greater than 0"):
+            self._build(timeout=0)
 
     def test_max_retries_zero_disables_retries(self) -> None:
         client_kwargs = self._build(max_retries=0)
@@ -136,6 +177,41 @@ class TestChatModelConstructor:
 
 
 ENDPOINT = "https://inference.generativeai.us-chicago-1.oci.oraclecloud.com"
+
+
+class TestSyncClientTimeout:
+    """The async client takes the sync client's timeout when it is a real one."""
+
+    @pytest.mark.parametrize("timeout", [30, 0.5, (5, 60), (0.25, 1.5)])
+    def test_numbers_and_pairs_are_forwarded(self, timeout: Any) -> None:
+        client = MagicMock()
+        client.base_client.timeout = timeout
+
+        assert async_support.sync_client_timeout(client) == timeout
+
+    @pytest.mark.parametrize(
+        "timeout", [MagicMock(), None, "30", (10,), (10, "60"), True, object()]
+    )
+    def test_anything_else_keeps_the_default(self, timeout: Any) -> None:
+        client = MagicMock()
+        client.base_client.timeout = timeout
+
+        assert async_support.sync_client_timeout(client) is None
+
+    def test_a_client_without_base_client_keeps_the_default(self) -> None:
+        assert async_support.sync_client_timeout(object()) is None
+
+    def test_the_chat_model_forwards_a_subsecond_timeout(self) -> None:
+        client = MagicMock()
+        client.base_client.timeout = (10, 0.5)
+        llm = ChatOCIGenAI(
+            model_id="meta.llama-3.3-70b-instruct",
+            service_endpoint=ENDPOINT,
+            client=client,
+        )
+
+        with patch.object(async_support, "_load_native_async_client_cls", lambda: None):
+            assert llm._async_client.timeout == (10, 0.5)
 
 
 def _throttled() -> ServiceError:
@@ -295,6 +371,18 @@ class TestAsyncFallbackTimeout:
 
         assert (timeout.sock_connect, timeout.sock_read) == (5, 120)
         assert timeout.total is None
+
+    def test_fractional_seconds_are_kept(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(
+            async_support, "_load_native_async_client_cls", lambda: None
+        )
+        client = OCIAsyncClient(
+            service_endpoint=ENDPOINT, signer=MagicMock(), timeout=0.5
+        )
+
+        assert client.timeout == (10, 0.5)
+        assert client._fallback_timeout(None).sock_read == 0.5
+        assert client._fallback_timeout(0.25).sock_read == 0.25
 
     @pytest.mark.parametrize("stream", [False, True])
     async def test_request_is_sent_with_the_split_limits(

@@ -25,18 +25,59 @@ class OCIAuthType(Enum):
     RESOURCE_PRINCIPAL = 4
 
 
+Seconds = Union[int, float]
+"""A timeout in seconds; fractions are kept (``0.5`` is half a second)."""
+
+TimeoutSpec = Union[Seconds, Tuple[Seconds, Seconds]]
+"""A read timeout, or a ``(connect_timeout, read_timeout)`` pair."""
+
+
+def _check_timeout_seconds(value: Any, what: str) -> Seconds:
+    """Return ``value`` when it is a positive number of seconds."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(
+            f"{what} must be a number of seconds, got {value!r}. Use a read "
+            "timeout such as 30 or 0.5, or a (connect, read) tuple."
+        )
+    if value <= 0:
+        raise ValueError(f"{what} must be greater than 0 seconds, got {value!r}.")
+    return value
+
+
 def _resolve_timeout(
-    timeout: Optional[Union[int, float, Tuple[int, int]]] = None,
-) -> Tuple[int, int]:
-    """Resolve timeout from parameter or OCI_REQUEST_TIMEOUT env var."""
+    timeout: Optional[TimeoutSpec] = None,
+) -> Tuple[Seconds, Seconds]:
+    """Resolve timeout from parameter or OCI_REQUEST_TIMEOUT env var.
+
+    Fractional seconds are preserved: ``0.5`` becomes ``(10, 0.5)``.
+    """
     if timeout is not None:
         if isinstance(timeout, tuple):
-            return timeout
-        return (_DEFAULT_CONNECT_TIMEOUT, int(timeout))
+            if len(timeout) != 2:
+                raise ValueError(
+                    "timeout tuple must be (connect_timeout, read_timeout), "
+                    f"got {timeout!r}."
+                )
+            return (
+                _check_timeout_seconds(timeout[0], "connect timeout"),
+                _check_timeout_seconds(timeout[1], "read timeout"),
+            )
+        return (_DEFAULT_CONNECT_TIMEOUT, _check_timeout_seconds(timeout, "timeout"))
 
     env_timeout = os.environ.get("OCI_REQUEST_TIMEOUT")
     if env_timeout:
-        return (_DEFAULT_CONNECT_TIMEOUT, int(env_timeout))
+        try:
+            read_timeout = float(env_timeout)
+        except ValueError:
+            raise ValueError(
+                f"OCI_REQUEST_TIMEOUT must be a number of seconds, got {env_timeout!r}."
+            ) from None
+        if read_timeout.is_integer():
+            read_timeout = int(read_timeout)
+        return (
+            _DEFAULT_CONNECT_TIMEOUT,
+            _check_timeout_seconds(read_timeout, "OCI_REQUEST_TIMEOUT"),
+        )
 
     return (_DEFAULT_CONNECT_TIMEOUT, _DEFAULT_READ_TIMEOUT)
 
@@ -77,7 +118,7 @@ def create_oci_client_kwargs(
     service_endpoint: Optional[str] = None,
     auth_file_location: str = "~/.oci/config",
     auth_profile: str = "DEFAULT",
-    timeout: Optional[Union[int, float, Tuple[int, int]]] = None,
+    timeout: Optional[TimeoutSpec] = None,
     max_retries: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Create OCI client kwargs based on authentication type.

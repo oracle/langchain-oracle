@@ -25,7 +25,7 @@ from typing import (
     Dict,
     Optional,
     Tuple,
-    Union,
+    cast,
 )
 
 import aiohttp
@@ -33,7 +33,7 @@ import certifi
 import requests
 from oci.exceptions import ServiceError
 
-from langchain_oci.common.auth import _resolve_timeout
+from langchain_oci.common.auth import Seconds, TimeoutSpec, _resolve_timeout
 
 logger = logging.getLogger(__name__)
 
@@ -115,6 +115,30 @@ def sync_client_retry_strategy(client: Any) -> Optional[Any]:
     return None
 
 
+def sync_client_timeout(client: Any) -> Optional[TimeoutSpec]:
+    """Return the ``(connect, read)`` timeout the sync SDK client was built with.
+
+    The async client shares the sync client's timeout (``timeout`` on the
+    model sets it). Anything that is not a number of seconds or a pair of
+    them -- for example the attribute of a mocked or hand-written client --
+    is ignored, which leaves the default in place.
+    """
+    timeout = getattr(getattr(client, "base_client", None), "timeout", None)
+    if _is_seconds(timeout):
+        return cast(Seconds, timeout)
+    if (
+        isinstance(timeout, tuple)
+        and len(timeout) == 2
+        and all(_is_seconds(value) for value in timeout)
+    ):
+        return cast(Tuple[Seconds, Seconds], timeout)
+    return None
+
+
+def _is_seconds(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
 class OCIAsyncRequestError(RuntimeError):
     """Non-200 response from the async OCI GenAI REST call.
 
@@ -162,7 +186,7 @@ class OCIAsyncClient:
         service_endpoint: str,
         signer: Any,
         config: Optional[Dict[str, Any]] = None,
-        timeout: Optional[Union[int, float, Tuple[int, int]]] = None,
+        timeout: Optional[TimeoutSpec] = None,
         retry_strategy: Optional[Any] = None,
     ):
         """Initialize the async client.
@@ -185,7 +209,7 @@ class OCIAsyncClient:
         self.service_endpoint = service_endpoint.rstrip("/")
         self.signer = signer
         self.config = config or {}
-        self.timeout: Tuple[int, int] = _resolve_timeout(timeout)
+        self.timeout: Tuple[Seconds, Seconds] = _resolve_timeout(timeout)
         self.retry_strategy = retry_strategy
         self._session: Optional[aiohttp.ClientSession] = None
         self._ensure_signer()
@@ -297,7 +321,7 @@ class OCIAsyncClient:
         )
         return strategy if strategy is not None else retry.DEFAULT_RETRY_STRATEGY
 
-    def _fallback_timeout(self, timeout: Optional[int]) -> aiohttp.ClientTimeout:
+    def _fallback_timeout(self, timeout: Optional[Seconds]) -> aiohttp.ClientTimeout:
         """Timeout for one request on the aiohttp transport.
 
         Maps the ``(connect, read)`` pair the way the SDK's native async
@@ -309,7 +333,7 @@ class OCIAsyncClient:
         """
         connect, read = self.timeout
         if timeout is not None:
-            read = int(timeout)
+            read = timeout
         return aiohttp.ClientTimeout(
             total=None, connect=connect, sock_connect=connect, sock_read=read
         )
@@ -471,7 +495,7 @@ class OCIAsyncClient:
         chat_request_dict: Dict[str, Any],
         serving_mode_dict: Dict[str, Any],
         stream: bool = False,
-        timeout: Optional[int] = None,
+        timeout: Optional[Seconds] = None,
     ) -> AsyncIterator[Dict[str, Any]]:
         """Make async chat request to OCI GenAI.
 
@@ -522,7 +546,7 @@ class OCIAsyncClient:
     async def embed_text_async(
         self,
         embed_text_details_dict: Dict[str, Any],
-        timeout: Optional[int] = None,
+        timeout: Optional[Seconds] = None,
     ) -> Dict[str, Any]:
         """Make async embed-text request to OCI GenAI.
 
@@ -560,7 +584,7 @@ class OCIAsyncClient:
     async def rerank_text_async(
         self,
         rerank_text_details_dict: Dict[str, Any],
-        timeout: Optional[int] = None,
+        timeout: Optional[Seconds] = None,
     ) -> Dict[str, Any]:
         """Make async rerank request to OCI GenAI.
 
@@ -599,7 +623,7 @@ class OCIAsyncClient:
         self,
         generate_text_details_dict: Dict[str, Any],
         stream: bool = False,
-        timeout: Optional[int] = None,
+        timeout: Optional[Seconds] = None,
     ) -> AsyncIterator[Dict[str, Any]]:
         """Make async generate-text (completion) request to OCI GenAI.
 
