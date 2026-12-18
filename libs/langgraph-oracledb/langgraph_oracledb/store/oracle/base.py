@@ -561,6 +561,22 @@ class BaseOracleStore(Generic[C]):
         column = f"{alias}.expires_at" if alias else "expires_at"
         return f"({column} IS NULL OR {column} > CURRENT_TIMESTAMP)"
 
+    def _search_ttl_refresh_sql(self, hint: str = "") -> str:
+        """UPDATE refreshing the TTL of one item found by a search.
+
+        With `omit_expired`, the expiry check is repeated here: the search
+        already filtered expired rows, but an item can expire between that
+        SELECT and this UPDATE, and refreshing it then would make it visible
+        again.
+        """
+        expiry_condition = self._expiry_condition()
+        expiry_clause = f" AND {expiry_condition}" if expiry_condition else ""
+        return f"""
+            UPDATE {hint}{self.table_names["store"]}
+            SET expires_at = CURRENT_TIMESTAMP + NUMTODSINTERVAL(ttl_minutes, 'MINUTE')
+            WHERE prefix = :prefix AND key = :key AND ttl_minutes IS NOT NULL{expiry_clause}
+        """
+
     def _get_batch_GET_ops_queries(
         self,
         get_ops: Sequence[tuple[int, GetOp]],
@@ -1599,12 +1615,8 @@ class OracleStore(BaseStore, BaseOracleStore[oracledb.Connection]):
             if op.refresh_ttl and items:
                 # Use individual updates with NOWAIT to avoid deadlocks
                 # If we can't get a lock immediately, skip the TTL refresh for that item
+                ttl_update_query = self._search_ttl_refresh_sql(hint="/*+ NOWAIT */ ")
                 for item in items:
-                    ttl_update_query = f"""
-                        UPDATE /*+ NOWAIT */ {self.table_names["store"]} 
-                        SET expires_at = CURRENT_TIMESTAMP + NUMTODSINTERVAL(ttl_minutes, 'MINUTE')
-                        WHERE prefix = :prefix AND key = :key AND ttl_minutes IS NOT NULL
-                    """
                     try:
                         cur.execute(
                             ttl_update_query,
