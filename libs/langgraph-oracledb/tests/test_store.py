@@ -5,6 +5,7 @@ import datetime
 import time
 from types import SimpleNamespace
 from unittest.mock import Mock
+from uuid import uuid4
 
 import oracledb
 import pytest
@@ -232,6 +233,62 @@ def test_search_ttl_refresh_unexpected_errors_raise(monkeypatch):
 
     with pytest.raises(FakeDatabaseError):
         store._batch_search_ops(prepared_statements, search_ops, [None], cursor)
+
+
+def _unconnected_store(ttl: dict | None) -> OracleStore:
+    """A store that can build queries without a database connection."""
+    store = OracleStore.__new__(OracleStore)
+    store.ttl_config = ttl  # type: ignore[assignment]
+    store.index_config = None
+    store.table_names = {"store": "store_ttl_test"}
+    return store
+
+
+def _prepared_read_sql(store: OracleStore) -> dict[str, str]:
+    get_queries = store._get_batch_GET_ops_queries(
+        [(0, GetOp(namespace=("ns",), key="k", refresh_ttl=True))]
+    )
+    search_queries, _ = store._prepare_batch_search_queries(
+        [(0, SearchOp(namespace_prefix=("ns",), filter=None, limit=5, offset=0))]
+    )
+    list_queries = store._get_batch_list_namespaces_queries(
+        [
+            (
+                0,
+                ListNamespacesOp(
+                    match_conditions=None, max_depth=None, limit=5, offset=0
+                ),
+            )
+        ]
+    )
+    return {
+        "refresh": get_queries[0][0],
+        "get": get_queries[1][0],
+        "search": search_queries[0][0],
+        "search_refresh": store._search_ttl_refresh_sql(),
+        "list": list_queries[0][0],
+    }
+
+
+def test_omit_expired_filters_every_read_query() -> None:
+    sql = _prepared_read_sql(_unconnected_store({"omit_expired": True}))
+
+    unaliased = "(expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP)"
+    assert unaliased in sql["get"]
+    # The refresh must skip expired rows too, or a read would revive them.
+    assert unaliased in sql["refresh"]
+    assert unaliased in sql["search_refresh"]
+    assert unaliased in sql["list"]
+    assert (
+        "(st.expires_at IS NULL OR st.expires_at > CURRENT_TIMESTAMP)" in sql["search"]
+    )
+
+
+@pytest.mark.parametrize("ttl", [None, {}, {"omit_expired": False}])
+def test_expired_rows_are_not_filtered_unless_requested(ttl: dict | None) -> None:
+    sql = _prepared_read_sql(_unconnected_store(ttl))
+
+    assert all("expires_at >" not in query for query in sql.values())
 
 
 class TestStoreSearchSync:
@@ -810,6 +867,103 @@ class TestStoreSearchSync:
         # Now has been more than TTL_SECONDS
         res = store.search(ns, query="bar", refresh_ttl=False)
         assert len(res) == 0
+
+    def test_omit_expired_hides_unswept_items(self) -> None:
+        """With `omit_expired`, an expired item is hidden before any sweep."""
+        conn_string = _get_conn_string()
+        ns = ("ttl", "omit")
+
+        def open_store(suffix: str, omit_expired: bool):
+            return OracleStore.from_conn_string(
+                conn_string,
+                ttl={"omit_expired": omit_expired, "refresh_on_read": True},
+                table_suffix=suffix,
+            )
+
+        # The sweeper is never started, so expired rows stay in the table.
+        for omit_expired in (True, False):
+            suffix = f"ttl_{uuid4().hex[:8]}"
+            with open_store(suffix, omit_expired) as ttl_store:
+                ttl_store.setup()
+                try:
+                    ttl_store.put(ns, "short", {"v": 1}, ttl=1 / 60)
+                    ttl_store.put(ns, "long", {"v": 2}, ttl=10)
+                    ttl_store.put(ns + ("gone",), "short", {"v": 3}, ttl=1 / 60)
+                    time.sleep(2.5)
+
+                    short = ttl_store.get(ns, "short")
+                    keys = {item.key for item in ttl_store.search(ns)}
+                    namespaces = set(ttl_store.list_namespaces(prefix=ns))
+
+                    assert ttl_store.get(ns, "long") is not None
+                    if omit_expired:
+                        assert short is None
+                        assert keys == {"long"}
+                        assert namespaces == {ns}
+                        # Reading with a TTL refresh did not revive the item.
+                        assert ttl_store.get(ns, "short", refresh_ttl=True) is None
+                    else:
+                        assert short is not None
+                        assert keys == {"short", "long"}
+                        assert namespaces == {ns, ns + ("gone",)}
+                finally:
+                    ttl_store.teardown()
+
+    def test_omit_expired_search_refresh_does_not_revive_an_item(
+        self, monkeypatch
+    ) -> None:
+        """An item that expires between a search's SELECT and its TTL refresh
+        stays expired: the refresh repeats the expiry check."""
+        conn_string = _get_conn_string()
+        ns = ("ttl", "race")
+        with OracleStore.from_conn_string(
+            conn_string,
+            ttl={"omit_expired": True, "refresh_on_read": True},
+            table_suffix=f"ttl_{uuid4().hex[:8]}",
+        ) as ttl_store:
+            ttl_store.setup()
+            try:
+                table = ttl_store.table_names["store"]
+                ttl_store.put(ns, "item", {"v": 1}, ttl=10)
+                raced: list[str] = []
+                original_execute = oracledb.Cursor.execute
+
+                def expiring_execute(cur, statement, parameters=None, *a, **kw):
+                    # The search found the item; expire it just before the
+                    # refresh UPDATE runs, in the same session.
+                    if (
+                        statement
+                        and "SET expires_at = CURRENT_TIMESTAMP +" in statement
+                        and ":prefix" in statement
+                    ):
+                        original_execute(
+                            cur,
+                            f"UPDATE {table} SET expires_at = "
+                            "CURRENT_TIMESTAMP - INTERVAL '1' MINUTE "
+                            "WHERE prefix = :prefix AND key = :key",
+                            parameters,
+                        )
+                        raced.append(parameters["key"])
+                    return original_execute(cur, statement, parameters, *a, **kw)
+
+                monkeypatch.setattr(oracledb.Cursor, "execute", expiring_execute)
+                found = ttl_store.search(ns, refresh_ttl=True)
+                monkeypatch.undo()
+
+                assert [item.key for item in found] == ["item"]
+                assert raced == ["item"]
+                # The refresh did not bring the expired item back.
+                assert ttl_store.get(ns, "item") is None
+                assert ttl_store.search(ns) == []
+                with oracledb.connect(**DEFAULT_CONNECTION_INFO) as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            f"SELECT COUNT(*) FROM {table} "
+                            "WHERE key = 'item' AND expires_at < CURRENT_TIMESTAMP"
+                        )
+                        assert cur.fetchone()[0] == 1
+            finally:
+                ttl_store.teardown()
 
     def test_non_ascii(
         self,

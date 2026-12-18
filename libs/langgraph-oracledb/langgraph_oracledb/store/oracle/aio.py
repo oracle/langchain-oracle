@@ -578,12 +578,8 @@ class AsyncOracleStore(
                 items.append(_row_to_search_item(namespace, row))
 
             if op.refresh_ttl and items:
+                ttl_update_query = self._search_ttl_refresh_sql()
                 for item in items:
-                    ttl_update_query = f"""
-                        UPDATE {self.table_names["store"]} 
-                        SET expires_at = CURRENT_TIMESTAMP + NUMTODSINTERVAL(ttl_minutes, 'MINUTE')
-                        WHERE prefix = :prefix AND key = :key AND ttl_minutes IS NOT NULL
-                    """
                     try:
                         await cur.execute(
                             ttl_update_query,
