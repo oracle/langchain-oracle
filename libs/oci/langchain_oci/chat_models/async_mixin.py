@@ -19,7 +19,12 @@ from langchain_core.messages.ai import UsageMetadata
 from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
 
 from langchain_oci.chat_models.providers.generic import normalize_logprobs
-from langchain_oci.common.async_support import OCIAsyncClient, OCIAsyncRequestError
+from langchain_oci.common.async_support import (
+    OCIAsyncClient,
+    OCIAsyncRequestError,
+    sync_client_retry_strategy,
+    sync_client_timeout,
+)
 from langchain_oci.common.param_compat import (
     PARAM_RETRY_ATTEMPTS,
     adjust_request_for_param_error,
@@ -47,7 +52,10 @@ class ChatOCIGenAIAsyncMixin:
             service_endpoint=self.service_endpoint,  # type: ignore[attr-defined]
             signer=base_client.signer,
             config=getattr(base_client, "config", {}),
-            timeout=getattr(base_client, "timeout", None),
+            timeout=sync_client_timeout(self.client),  # type: ignore[attr-defined]
+            retry_strategy=sync_client_retry_strategy(
+                self.client  # type: ignore[attr-defined]
+            ),
         )
 
     async def aclose(self) -> None:

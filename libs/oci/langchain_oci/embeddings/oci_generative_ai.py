@@ -8,7 +8,11 @@ from langchain_core.embeddings import Embeddings
 from langchain_core.utils import pre_init
 from pydantic import BaseModel, ConfigDict
 
-from langchain_oci.common.async_support import OCIAsyncClient
+from langchain_oci.common.async_support import (
+    OCIAsyncClient,
+    sync_client_retry_strategy,
+    sync_client_timeout,
+)
 from langchain_oci.common.auth import create_oci_client_kwargs
 from langchain_oci.common.utils import CUSTOM_ENDPOINT_PREFIX
 from langchain_oci.embeddings.image import ImageEmbeddingMixin
@@ -263,7 +267,8 @@ class OCIGenAIEmbeddings(BaseModel, Embeddings, ImageEmbeddingMixin):
             service_endpoint=self.service_endpoint,  # type: ignore[arg-type]
             signer=base_client.signer,
             config=getattr(base_client, "config", {}),
-            timeout=getattr(base_client, "timeout", None),
+            timeout=sync_client_timeout(self.client),
+            retry_strategy=sync_client_retry_strategy(self.client),
         )
 
     async def aclose(self) -> None:

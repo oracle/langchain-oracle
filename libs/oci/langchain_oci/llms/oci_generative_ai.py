@@ -7,7 +7,17 @@ import json
 import warnings
 from abc import ABC, abstractmethod
 from functools import cached_property
-from typing import Any, AsyncIterator, Dict, Iterator, List, Mapping, Optional
+from typing import (
+    Any,
+    AsyncIterator,
+    Dict,
+    Iterator,
+    List,
+    Mapping,
+    Optional,
+    Tuple,
+    Union,
+)
 
 from langchain_core.callbacks import (
     AsyncCallbackManagerForLLMRun,
@@ -18,7 +28,11 @@ from langchain_core.outputs import GenerationChunk
 from langchain_core.utils import pre_init
 from pydantic import BaseModel, ConfigDict, Field
 
-from langchain_oci.common.async_support import OCIAsyncClient
+from langchain_oci.common.async_support import (
+    OCIAsyncClient,
+    sync_client_retry_strategy,
+    sync_client_timeout,
+)
 from langchain_oci.common.auth import create_oci_client_kwargs
 from langchain_oci.common.utils import CUSTOM_ENDPOINT_PREFIX, is_sse_sentinel
 from langchain_oci.llms.utils import enforce_stop_tokens
@@ -112,6 +126,26 @@ class OCIGenAIBase(BaseModel, ABC):
     is_stream: bool = False
     """Whether to stream back partial progress"""
 
+    timeout: Optional[
+        Union[int, float, Tuple[Union[int, float], Union[int, float]]]
+    ] = None
+    """Request timeout in seconds: a read timeout, or a
+    ``(connect_timeout, read_timeout)`` tuple. Fractions of a second are kept
+    (``0.5`` is half a second). Defaults to ``(10, 240)``, or to the
+    ``OCI_REQUEST_TIMEOUT`` environment variable when it is set.
+    Ignored when ``client`` is passed."""
+
+    max_retries: Optional[int] = None
+    """Maximum number of retries after the first attempt. ``None`` keeps the
+    OCI SDK default retry strategy (up to 8 attempts); ``0`` disables retries.
+    Applies to sync and async calls. Ignored when ``client`` is passed.
+
+    This covers the OCI SDK's retries of the same request after a transient
+    failure (throttling, 5xx, connection errors). It does not cover the
+    parameter-compatibility resend: when a model rejects a parameter with a
+    fixable HTTP 400, the request is corrected and sent again, at most twice,
+    whatever ``max_retries`` is."""
+
     max_sequential_tool_calls: int = 8
     """Maximum tool calls before forcing final answer.
     Prevents infinite loops while allowing multi-step orchestration."""
@@ -141,6 +175,8 @@ class OCIGenAIBase(BaseModel, ABC):
                 service_endpoint=values["service_endpoint"],
                 auth_file_location=values["auth_file_location"],
                 auth_profile=values["auth_profile"],
+                timeout=values.get("timeout"),
+                max_retries=values.get("max_retries"),
             )
 
             values["client"] = oci.generative_ai_inference.GenerativeAiInferenceClient(
@@ -383,7 +419,8 @@ class OCIGenAI(LLM, OCIGenAIBase):
             service_endpoint=self.service_endpoint,  # type: ignore[arg-type]
             signer=base_client.signer,
             config=getattr(base_client, "config", {}),
-            timeout=getattr(base_client, "timeout", None),
+            timeout=sync_client_timeout(self.client),
+            retry_strategy=sync_client_retry_strategy(self.client),
         )
 
     async def aclose(self) -> None:
