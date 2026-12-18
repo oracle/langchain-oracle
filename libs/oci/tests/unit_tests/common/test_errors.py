@@ -7,7 +7,7 @@ from unittest.mock import MagicMock
 
 import langchain_core.exceptions as core_exceptions
 import pytest
-from oci.exceptions import ServiceError
+from oci.exceptions import ServiceError, TransientServiceError
 
 from langchain_oci.chat_models import ChatOCIGenAI
 from langchain_oci.common import errors
@@ -147,6 +147,106 @@ class TestTranslatedErrors:
         assert translated.body == OPENAI_OVERFLOW
         assert "status 400" in str(translated)
 
+    def test_nested_openai_error_is_classified_and_kept(self) -> None:
+        """OpenAI-style bodies nest the details under "error".
+
+        The SDK then leaves ``code`` and ``message`` unset and merges the body
+        into ``args[0]``, so that is where the condition has to be read from.
+        """
+        body = {
+            "error": {
+                "message": (
+                    "This model's maximum context length is 128000 tokens. "
+                    "However, your messages resulted in 150000 tokens."
+                ),
+                "type": "invalid_request_error",
+                "param": "messages",
+                "code": "context_length_exceeded",
+            }
+        }
+        original = ServiceError(
+            400,
+            None,
+            {"opc-request-id": "req-1"},
+            None,
+            operation_name="chat",
+            deserialized_data=body,
+        )
+        assert original.args[0]["error"] == body["error"]
+
+        translated = translate_oci_error(original)
+
+        assert isinstance(translated, _standard("ContextOverflowError"))
+        assert isinstance(translated, ServiceError)
+        assert translated.status == 400
+        assert translated.code is None
+        assert translated.message is None
+        assert translated.operation_name == "chat"
+        # Nothing the SDK reported is dropped.
+        assert translated.args == original.args
+        assert translated.args[0]["error"]["code"] == "context_length_exceeded"
+        assert str(translated) == str(original)
+
+    def test_nested_error_without_an_overflow_is_an_invalid_request(self) -> None:
+        original = ServiceError(
+            400,
+            None,
+            {},
+            None,
+            deserialized_data={
+                "error": {
+                    "message": "Unsupported value: 'temperature' does not support 2.5",
+                    "type": "invalid_request_error",
+                    "param": "temperature",
+                    "code": "unsupported_value",
+                }
+            },
+        )
+
+        translated = translate_oci_error(original)
+
+        assert isinstance(translated, _standard("ModelInvalidRequestError"))
+        assert translated.args == original.args
+
+    def test_nested_error_as_a_string_is_read(self) -> None:
+        original = ServiceError(
+            400, None, {}, None, deserialized_data={"error": OPENAI_INPUT_LIMIT}
+        )
+
+        assert isinstance(
+            translate_oci_error(original), _standard("ContextOverflowError")
+        )
+
+    @pytest.mark.parametrize("status", [429, 500, 503])
+    def test_transient_service_error_stays_transient(self, status: int) -> None:
+        """The SDK raises this subtype when its circuit breaker counts a
+        failure as transient; callers catching it for their own retry policy
+        must still see the translated error."""
+        original = TransientServiceError(
+            status, "x", {"opc-request-id": "req-1"}, "later", operation_name="chat"
+        )
+
+        translated = translate_oci_error(original)
+
+        assert isinstance(translated, TransientServiceError)
+        assert isinstance(translated, ServiceError)
+        assert isinstance(translated, _standard("ModelError"))
+        assert translated.operation_name == "chat"
+        assert translated.request_id == "req-1"
+        assert translated.args == original.args
+        assert type(translated).__name__.startswith("OCITransient")
+
+        with pytest.raises(TransientServiceError):
+            raise translated
+        with pytest.raises(_standard("ModelError")):
+            raise translated
+
+    def test_plain_service_error_does_not_become_transient(self) -> None:
+        translated = translate_oci_error(_service_error(429))
+
+        assert isinstance(translated, ServiceError)
+        assert not isinstance(translated, TransientServiceError)
+
     @pytest.mark.parametrize(
         ("status", "retryable"),
         [(400, False), (401, False), (404, False), (429, True), (500, True)],
@@ -247,3 +347,33 @@ class TestChatModel:
             llm.invoke("hello")
 
         assert isinstance(exc_info.value, _standard("ModelNotFoundError"))
+
+    def test_existing_transient_error_handlers_still_catch_it(self) -> None:
+        llm = self._llm(TransientServiceError(429, "429", {}, "Too many requests"))
+
+        with pytest.raises(TransientServiceError) as exc_info:
+            llm.invoke("hello")
+
+        assert isinstance(exc_info.value, _standard("ModelRateLimitError"))
+        assert exc_info.value.status == 429
+
+    def test_invoke_classifies_a_nested_openai_overflow(self) -> None:
+        llm = self._llm(
+            ServiceError(
+                400,
+                None,
+                {},
+                None,
+                deserialized_data={
+                    "error": {
+                        "message": "Input tokens exceed the configured limit",
+                        "code": "context_length_exceeded",
+                    }
+                },
+            )
+        )
+
+        with pytest.raises(_standard("ContextOverflowError")) as exc_info:
+            llm.invoke("hello")
+
+        assert exc_info.value.args[0]["error"]["code"] == "context_length_exceeded"

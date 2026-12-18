@@ -8,9 +8,11 @@
 decide whether to retry, fall back or summarise without knowing the provider.
 
 The translated exceptions also inherit from the error type that was raised
-before (``oci.exceptions.ServiceError`` on the sync paths,
-:class:`~langchain_oci.common.async_support.OCIAsyncRequestError` on the async
-ones), so existing ``except`` clauses and attribute access keep working.
+before (``oci.exceptions.ServiceError``, or the ``TransientServiceError``
+subtype the SDK raises for failures its circuit breaker counts as transient,
+on the sync paths; :class:`~langchain_oci.common.async_support.OCIAsyncRequestError`
+on the async ones), so existing ``except`` clauses and attribute access keep
+working, and ``args`` carries the same details as the original error.
 
 ``langchain-core`` releases that predate the standard exceptions are still
 supported: there the original error is raised unchanged.
@@ -19,7 +21,7 @@ supported: there the original error is raised unchanged.
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, NoReturn, Optional, Tuple, Type
+from typing import Any, Dict, Iterator, NoReturn, Optional, Tuple, Type
 
 import langchain_core.exceptions as _core_exceptions
 from oci.exceptions import ServiceError
@@ -85,11 +87,49 @@ def _standard_error_for(status: Any, text: str) -> Optional[Type[Exception]]:
     return None
 
 
+def _service_error_text(error: ServiceError) -> str:
+    """Collect the text that identifies the condition of a ``ServiceError``.
+
+    The SDK sets ``code`` and ``message`` from the top level of the response
+    body. OpenAI-style bodies nest them under ``"error"`` instead, so the top
+    level is empty and the details live in ``error.args[0]["error"]``. Both
+    places are read.
+    """
+    parts = [str(error.code or ""), str(error.message or "")]
+    details = error.args[0] if error.args else None
+    if isinstance(details, dict):
+        parts.extend(_nested_error_text(details.get("error")))
+    return " ".join(part for part in parts if part)
+
+
+def _nested_error_text(nested: Any) -> Iterator[str]:
+    if isinstance(nested, str):
+        yield nested
+    elif isinstance(nested, dict):
+        for key in ("code", "type", "param", "message"):
+            value = nested.get(key)
+            if isinstance(value, str):
+                yield value
+
+
 def _translated_type(original: type, standard: type) -> type:
-    """Build (once) a class that is both the original and the standard error."""
+    """Build (once) a class that is both the original and the standard error.
+
+    ``original`` is the concrete type that was raised, so a
+    ``TransientServiceError`` stays one and callers that catch it to apply
+    their own retry policy still see a translated 429 or 5xx.
+    """
     key = (original, standard)
     if key not in _translated_types:
-        prefix = "OCIAsync" if original is OCIAsyncRequestError else "OCI"
+        if original is OCIAsyncRequestError:
+            prefix = "OCIAsync"
+        elif original is ServiceError:
+            prefix = "OCI"
+        else:
+            name = original.__name__
+            if name.endswith("ServiceError"):
+                name = name[: -len("ServiceError")]
+            prefix = f"OCI{name}"
         _translated_types[key] = type(
             f"{prefix}{standard.__name__}",
             (original, standard),
@@ -112,7 +152,7 @@ def translate_oci_error(error: BaseException) -> BaseException:
         return error
 
     if isinstance(error, ServiceError):
-        standard = _standard_error_for(error.status, f"{error.code} {error.message}")
+        standard = _standard_error_for(error.status, _service_error_text(error))
         if standard is None:
             return error
         kwargs = {
@@ -120,9 +160,13 @@ def translate_oci_error(error: BaseException) -> BaseException:
             for name in _SERVICE_ERROR_KWARGS
             if getattr(error, name, None) is not None
         }
-        translated: BaseException = _translated_type(ServiceError, standard)(
+        translated: BaseException = _translated_type(type(error), standard)(
             error.status, error.code, error.headers, error.message, **kwargs
         )
+        # The SDK merges the response body into args[0]; keep it as it was so
+        # nothing the original error reported (for example the nested
+        # OpenAI-style "error" object) is lost, and str() is unchanged.
+        translated.args = error.args
         return translated
 
     if isinstance(error, OCIAsyncRequestError):
