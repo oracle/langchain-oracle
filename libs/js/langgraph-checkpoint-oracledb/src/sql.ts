@@ -150,7 +150,11 @@ FROM ${tables.checkpoint_writes} cw
 WHERE cw.thread_id = :thread_id
   AND cw.checkpoint_ns = :checkpoint_ns
   AND cw.checkpoint_id = :checkpoint_id
-ORDER BY cw.task_id, cw.idx`,
+ORDER BY
+  CASE WHEN cw.task_path = ' ' THEN 0 ELSE 1 END,
+  NLSSORT(cw.task_path, 'NLS_SORT=BINARY'),
+  NLSSORT(cw.task_id, 'NLS_SORT=BINARY'),
+  cw.idx`,
 
     SELECT_PENDING_SENDS_SQL: `SELECT
   cw.checkpoint_id,
@@ -167,7 +171,11 @@ WHERE cw.thread_id = :thread_id
     ) jt
   )
   AND cw.channel = :tasks_channel
-ORDER BY cw.checkpoint_id, cw.task_path, cw.task_id, cw.idx`,
+ORDER BY
+  cw.checkpoint_id,
+  NLSSORT(cw.task_path, 'NLS_SORT=BINARY'),
+  NLSSORT(cw.task_id, 'NLS_SORT=BINARY'),
+  cw.idx`,
 
     UPSERT_CHECKPOINT_BLOBS_SQL: `MERGE INTO ${tables.checkpoint_blobs} dst
 USING (

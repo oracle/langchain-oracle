@@ -8,6 +8,7 @@ import {
   encodeCheckpointNamespace,
   encodeTaskPath,
   getOracleCheckpointTables,
+  getOracleSQLStatements,
   getPendingSendsParams,
   validateTableSuffix,
 } from "../sql.js";
@@ -91,6 +92,21 @@ describe("Oracle SQL helpers", () => {
     expect(encodeTaskPath("")).toBe(" ");
     expect(() => encodeTaskPath(" ")).toThrow(
       "task_path cannot be a single space"
+    );
+  });
+
+  test("orders pending writes pathless first, then by task path, task id and index", () => {
+    // `writesSortKey` order: the order live execution applies a super-step's
+    // tasks, and the one `getTuple`/`list` must return `pendingWrites` in.
+    // The empty task path is stored as a single space, so it is ranked first
+    // explicitly instead of relying on how that space collates. The text keys
+    // sort on their bytes (NLSSORT ... BINARY) so a case-insensitive session
+    // collation cannot make distinct paths tie and fall back to the task id.
+    expect(getOracleSQLStatements().SELECT_CHECKPOINT_WRITES_SQL).toMatch(
+      /ORDER BY\s+CASE WHEN cw\.task_path = ' ' THEN 0 ELSE 1 END,\s+NLSSORT\(cw\.task_path, 'NLS_SORT=BINARY'\),\s+NLSSORT\(cw\.task_id, 'NLS_SORT=BINARY'\),\s+cw\.idx$/
+    );
+    expect(getOracleSQLStatements().SELECT_PENDING_SENDS_SQL).toMatch(
+      /ORDER BY\s+cw\.checkpoint_id,\s+NLSSORT\(cw\.task_path, 'NLS_SORT=BINARY'\),\s+NLSSORT\(cw\.task_id, 'NLS_SORT=BINARY'\),\s+cw\.idx$/
     );
   });
 

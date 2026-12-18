@@ -863,6 +863,99 @@ describeIfOracle("Oracle checkpoint Python parity", () => {
     });
   });
 
+  test("orders pending writes on bytes, independent of the session collation", async () => {
+    // Under a case-insensitive collation such as BINARY_CI, "A" and "a" tie
+    // in SQL and the task id would decide their order; LangGraph tells the
+    // paths apart before it compares task ids.
+    const suffix = uniqueCheckpointSuffix("COLLATION");
+    const connection = await oracledb.getConnection(oracleConnection);
+    const saver = new OracleCheckpointSaver({
+      connection,
+      tableSuffix: suffix,
+    });
+    const id = threadId("writes-collation-order");
+    try {
+      await connection.execute(
+        "ALTER SESSION SET NLS_COMP = LINGUISTIC NLS_SORT = BINARY_CI"
+      );
+      const saved = await saver.put(
+        { configurable: { thread_id: id } },
+        checkpoint(),
+        metadata(),
+        {}
+      );
+      // Mixed-case paths with task ids in the reverse order.
+      await saver.putWrites(saved, [["ch", "lower"]], "a-task", "a:node");
+      await saver.putWrites(saved, [["ch", "upper"]], "z-task", "A:node");
+      await saver.putWrites(saved, [["ch", "lower-2"]], "b-task", "b:node");
+      await saver.putWrites(saved, [["ch", "upper-2"]], "y-task", "B:node");
+
+      const expected = [
+        ["z-task", "ch", "upper"],
+        ["y-task", "ch", "upper-2"],
+        ["a-task", "ch", "lower"],
+        ["b-task", "ch", "lower-2"],
+      ];
+      const loaded = await saver.getTuple(saved);
+      expect(loaded?.pendingWrites).toEqual(expected);
+      const listed = await collect(saver.list(saved));
+      expect(listed.map((tuple) => tuple.pendingWrites)).toEqual([expected]);
+    } finally {
+      try {
+        await saver.deleteThread(id);
+        await saver.end();
+      } finally {
+        await connection.close();
+        await dropCheckpointTables(suffix);
+      }
+    }
+  });
+
+  test("returns pending writes pathless first, then in task path, task id, index order", async () => {
+    await withSaver(async (saver, trackThread) => {
+      const id = trackThread(threadId("writes-task-path-order"));
+      const saved = await saver.put(
+        { configurable: { thread_id: id } },
+        checkpoint(),
+        metadata(),
+        {}
+      );
+      // Task ids sort in the opposite order to the task paths, so ordering by
+      // task id alone returns these reversed.
+      await saver.putWrites(
+        saved,
+        [
+          ["ch", "second"],
+          ["ch", "third"],
+        ],
+        "a-task",
+        "~path, 2"
+      );
+      await saver.putWrites(saved, [["ch", "first"]], "z-task", "~path, 1");
+      // Writes stored without a task path (graph input, for example) come
+      // first. They are stored as a single space, and a tab sorts before a
+      // space, so ordering by the stored value alone would put this path first.
+      await saver.putWrites(saved, [["ch", "tab-path"]], "b-task", "\tworker");
+      await saver.putWrites(saved, [["ch", "no-path"]], "m-task");
+
+      const expected = [
+        ["m-task", "ch", "no-path"],
+        ["b-task", "ch", "tab-path"],
+        ["z-task", "ch", "first"],
+        ["a-task", "ch", "second"],
+        ["a-task", "ch", "third"],
+      ];
+
+      const loaded = await saver.getTuple(saved);
+      expect(loaded?.pendingWrites).toEqual(expected);
+
+      const listed = [];
+      for await (const tuple of saver.list(saved)) listed.push(tuple);
+      expect(listed).toHaveLength(1);
+      expect(listed[0].pendingWrites).toEqual(expected);
+    });
+  });
+
   test("does not carry pending writes onto the next checkpoint", async () => {
     await withSaver(async (saver, trackThread) => {
       const id = trackThread(threadId("writes-next-checkpoint"));

@@ -91,7 +91,11 @@ SELECT_PENDING_WRITES_SQL = """
     SELECT thread_id, checkpoint_ns, checkpoint_id, task_id, channel, type, blob 
     FROM checkpoint_writes 
     {where_clause}
-    ORDER BY task_id, idx
+    ORDER BY
+        CASE WHEN task_path = ' ' THEN 0 ELSE 1 END,
+        NLSSORT(task_path, 'NLS_SORT=BINARY'),
+        NLSSORT(task_id, 'NLS_SORT=BINARY'),
+        idx
 """
 
 SELECT_PENDING_SENDS_SQL = (
@@ -106,7 +110,10 @@ SELECT_PENDING_SENDS_SQL = (
         AND channel = '"""
     + TASKS
     + """'
-    ORDER BY task_path, task_id, idx
+    ORDER BY
+        NLSSORT(task_path, 'NLS_SORT=BINARY'),
+        NLSSORT(task_id, 'NLS_SORT=BINARY'),
+        idx
 """
 )
 
