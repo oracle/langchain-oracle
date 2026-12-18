@@ -863,6 +863,54 @@ describeIfOracle("Oracle checkpoint Python parity", () => {
     });
   });
 
+  test("orders pending writes on bytes, independent of the session collation", async () => {
+    // Under a case-insensitive collation such as BINARY_CI, "A" and "a" tie
+    // in SQL and the task id would decide their order; LangGraph tells the
+    // paths apart before it compares task ids.
+    const suffix = uniqueCheckpointSuffix("COLLATION");
+    const connection = await oracledb.getConnection(oracleConnection);
+    const saver = new OracleCheckpointSaver({
+      connection,
+      tableSuffix: suffix,
+    });
+    const id = threadId("writes-collation-order");
+    try {
+      await connection.execute(
+        "ALTER SESSION SET NLS_COMP = LINGUISTIC NLS_SORT = BINARY_CI"
+      );
+      const saved = await saver.put(
+        { configurable: { thread_id: id } },
+        checkpoint(),
+        metadata(),
+        {}
+      );
+      // Mixed-case paths with task ids in the reverse order.
+      await saver.putWrites(saved, [["ch", "lower"]], "a-task", "a:node");
+      await saver.putWrites(saved, [["ch", "upper"]], "z-task", "A:node");
+      await saver.putWrites(saved, [["ch", "lower-2"]], "b-task", "b:node");
+      await saver.putWrites(saved, [["ch", "upper-2"]], "y-task", "B:node");
+
+      const expected = [
+        ["z-task", "ch", "upper"],
+        ["y-task", "ch", "upper-2"],
+        ["a-task", "ch", "lower"],
+        ["b-task", "ch", "lower-2"],
+      ];
+      const loaded = await saver.getTuple(saved);
+      expect(loaded?.pendingWrites).toEqual(expected);
+      const listed = await collect(saver.list(saved));
+      expect(listed.map((tuple) => tuple.pendingWrites)).toEqual([expected]);
+    } finally {
+      try {
+        await saver.deleteThread(id);
+        await saver.end();
+      } finally {
+        await connection.close();
+        await dropCheckpointTables(suffix);
+      }
+    }
+  });
+
   test("returns pending writes pathless first, then in task path, task id, index order", async () => {
     await withSaver(async (saver, trackThread) => {
       const id = trackThread(threadId("writes-task-path-order"));

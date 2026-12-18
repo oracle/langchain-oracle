@@ -837,6 +837,42 @@ async def test_pending_writes_are_ordered_by_task_path(saver_name: str) -> None:
         assert listed[0].pending_writes == expected
 
 
+async def test_pending_writes_order_is_independent_of_session_collation() -> None:
+    """Text sort keys compare bytes, whatever the session collation.
+
+    Under `BINARY_CI`, "A:node" and "a:node" tie in SQL and `task_id` would
+    decide their order; LangGraph tells the paths apart before it compares
+    task ids. The task ids are chosen in the reverse order of the paths.
+    """
+    async with _async_saver("base") as saver:
+        async with saver._cursor() as cur:
+            await cur.execute(
+                "ALTER SESSION SET NLS_COMP = LINGUISTIC NLS_SORT = BINARY_CI"
+            )
+        stored = await saver.aput(
+            generate_config(str(uuid4())),
+            generate_checkpoint(),
+            generate_metadata(),
+            {},
+        )
+        await saver.aput_writes(stored, [("ch", "lower")], "a-task", "a:node")
+        await saver.aput_writes(stored, [("ch", "upper")], "z-task", "A:node")
+        await saver.aput_writes(stored, [("ch", "lower-2")], "b-task", "b:node")
+        await saver.aput_writes(stored, [("ch", "upper-2")], "y-task", "B:node")
+
+        expected = [
+            ("z-task", "ch", "upper"),
+            ("y-task", "ch", "upper-2"),
+            ("a-task", "ch", "lower"),
+            ("b-task", "ch", "lower-2"),
+        ]
+        loaded = await saver.aget_tuple(stored)
+        assert loaded is not None
+        assert loaded.pending_writes == expected
+        listed = [t async for t in saver.alist(stored)]
+        assert [t.pending_writes for t in listed] == [expected]
+
+
 @pytest.mark.parametrize("saver_name", ["base", "pool"])
 async def test_get_tuple_pending_writes(saver_name: str) -> None:
     async with _async_saver(saver_name) as saver:
