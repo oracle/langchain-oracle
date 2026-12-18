@@ -116,7 +116,9 @@ def test_sync_setup_fails_when_vector_table_missing_but_migration_recorded() -> 
 
 
 @pytest.mark.asyncio
-async def test_async_setup_fails_when_store_table_missing_but_migration_recorded() -> None:
+async def test_async_setup_fails_when_store_table_missing_but_migration_recorded() -> (
+    None
+):
     store = AsyncOracleStore(Mock(), table_suffix="demo")
 
     @asynccontextmanager
@@ -135,7 +137,9 @@ async def test_async_setup_fails_when_store_table_missing_but_migration_recorded
 
 
 @pytest.mark.asyncio
-async def test_async_setup_fails_when_vector_table_missing_but_migration_recorded() -> None:
+async def test_async_setup_fails_when_vector_table_missing_but_migration_recorded() -> (
+    None
+):
     store = AsyncOracleStore(Mock(), index=_vector_index_config(), table_suffix="demo")
 
     async def validate_configuration_noop(*_args, **_kwargs) -> None:

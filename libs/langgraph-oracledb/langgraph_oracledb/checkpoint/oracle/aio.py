@@ -173,10 +173,7 @@ class AsyncOracleSaver(BaseOracleSaver):
                 v["checkpoint"] = self._coerce_decimals(v["checkpoint"])
                 v["metadata"] = self._coerce_decimals(v["metadata"])
 
-            res = []
-            for blob_query, blob_args in self._channel_values_queries(values):
-                await cur.execute(blob_query, blob_args)
-                res.extend(await cur.fetchall())
+            res = await self._fetch_channel_values(cur, values)
             channel_values = self._get_channel_values(res, values)
 
             where_writes, args_writes = self._search_where_channels_pending_writes(
@@ -285,10 +282,7 @@ class AsyncOracleSaver(BaseOracleSaver):
             value["checkpoint"] = self._coerce_decimals(value["checkpoint"])
             value["metadata"] = self._coerce_decimals(value["metadata"])
 
-            res = []
-            for blob_query, blob_args in self._channel_values_queries([value]):
-                await cur.execute(blob_query, blob_args)
-                res.extend(await cur.fetchall())
+            res = await self._fetch_channel_values(cur, [value])
             channel_values = self._get_channel_values(res, [value])
             assert len(channel_values) == 1
 
@@ -450,6 +444,23 @@ class AsyncOracleSaver(BaseOracleSaver):
                 [str(thread_id)],
             )
             await cur.connection.commit()
+
+    async def _fetch_channel_values(
+        self, cur: oracledb.AsyncCursor, values: Sequence[dict[str, Any]]
+    ) -> Sequence[Any]:
+        """Run the blob queries for `values` and return all their rows."""
+        rows: list[Any] = []
+        for sql, args, lob_types in self._channel_values_queries(values):
+            binds: dict[str, Any] = dict(args)
+            for name, lob_type in lob_types.items():
+                # Over the VARCHAR2 bind limit: send the value as a temporary
+                # LOB, the way blob values are written.
+                lob = await cur.connection.createlob(lob_type)
+                await lob.write(args[name])
+                binds[name] = lob
+            await cur.execute(sql, binds)
+            rows.extend(await cur.fetchall())
+        return rows
 
     @asynccontextmanager
     async def _cursor(self) -> AsyncIterator[oracledb.AsyncCursor]:
