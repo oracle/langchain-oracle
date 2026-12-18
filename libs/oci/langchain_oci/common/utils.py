@@ -132,10 +132,109 @@ class OCIUtils:
             id=tool_id,
         )
 
+    # Keywords that annotate a schema without constraining it. When they sit
+    # next to a ``$ref`` they describe the field, so they replace the ones the
+    # referenced definition carries.
+    _SCHEMA_ANNOTATION_KEYWORDS = frozenset(
+        {
+            "title",
+            "description",
+            "default",
+            "examples",
+            "deprecated",
+            "readOnly",
+            "writeOnly",
+            "$comment",
+        }
+    )
+    # Bounds that combine into the stricter of the two values.
+    _SCHEMA_LOWER_BOUNDS = frozenset(
+        {
+            "minimum",
+            "exclusiveMinimum",
+            "minLength",
+            "minItems",
+            "minProperties",
+            "minContains",
+        }
+    )
+    _SCHEMA_UPPER_BOUNDS = frozenset(
+        {
+            "maximum",
+            "exclusiveMaximum",
+            "maxLength",
+            "maxItems",
+            "maxProperties",
+            "maxContains",
+        }
+    )
+
+    @staticmethod
+    def merge_ref_siblings(
+        resolved: Dict[str, Any], siblings: Dict[str, Any], ref: str
+    ) -> Dict[str, Any]:
+        """Apply the keywords found next to a ``$ref`` to its inlined definition.
+
+        JSON Schema allows keywords alongside ``$ref``; both the referenced
+        definition and the siblings apply. Annotations from the siblings
+        replace the definition's. A bound set on both sides combines into the
+        stricter value, ``required`` into the union and ``enum`` into the
+        intersection. Any other keyword set differently on both sides cannot
+        be expressed in one inlined schema and raises ``ValueError``.
+        """
+        merged = dict(resolved)
+        for key, value in siblings.items():
+            if key not in merged or merged[key] == value:
+                merged[key] = value
+                continue
+            current = merged[key]
+            if key in OCIUtils._SCHEMA_ANNOTATION_KEYWORDS:
+                merged[key] = value
+            elif key in OCIUtils._SCHEMA_LOWER_BOUNDS and OCIUtils._both_numbers(
+                current, value
+            ):
+                merged[key] = max(current, value)
+            elif key in OCIUtils._SCHEMA_UPPER_BOUNDS and OCIUtils._both_numbers(
+                current, value
+            ):
+                merged[key] = min(current, value)
+            elif key == "required" and OCIUtils._both_lists(current, value):
+                merged[key] = list(current) + [v for v in value if v not in current]
+            elif (
+                key == "enum"
+                and OCIUtils._both_lists(current, value)
+                and any(v in value for v in current)
+            ):
+                merged[key] = [v for v in current if v in value]
+            else:
+                raise ValueError(
+                    f"Schema keyword '{key}' is set to {value!r} next to "
+                    f"'$ref': '{ref}' and to {current!r} in the referenced "
+                    "definition. OCI Generative AI does not support '$ref', "
+                    "and the two values cannot be combined into one inlined "
+                    "schema. Move the keyword into the definition or drop it."
+                )
+        return merged
+
+    @staticmethod
+    def _both_numbers(a: Any, b: Any) -> bool:
+        return all(
+            isinstance(v, (int, float)) and not isinstance(v, bool) for v in (a, b)
+        )
+
+    @staticmethod
+    def _both_lists(a: Any, b: Any) -> bool:
+        return isinstance(a, list) and isinstance(b, list)
+
     @staticmethod
     def resolve_schema_refs(schema: Dict[str, Any]) -> Dict[str, Any]:
         """
         OCI Generative AI doesn't support $ref and $defs, so we inline all references.
+
+        Keywords next to a ``$ref`` (a field description, ``minLength``, ...)
+        are kept and applied to the inlined definition; see
+        :meth:`merge_ref_siblings` for how they combine. A recursive reference
+        is replaced with a bare ``{"type": "object"}``.
         """
         defs = schema.get("$defs", {})  # OCI Generative AI doesn't support $defs
         resolving_stack: set[str] = set()
@@ -147,12 +246,19 @@ class OCIUtils:
                     if ref.startswith("#/$defs/"):
                         key = ref.split("/")[-1]
                         if key in resolving_stack:
-                            return {"type": "object"}
-                        resolving_stack.add(key)
-                        try:
-                            return resolve(defs.get(key, obj))
-                        finally:
-                            resolving_stack.discard(key)
+                            target: Dict[str, Any] = {"type": "object"}
+                        else:
+                            resolving_stack.add(key)
+                            try:
+                                target = resolve(defs.get(key, obj))
+                            finally:
+                                resolving_stack.discard(key)
+                        siblings = {k: v for k, v in obj.items() if k != "$ref"}
+                        if not siblings:
+                            return target
+                        return OCIUtils.merge_ref_siblings(
+                            target, resolve(siblings), ref
+                        )
                     return obj  # Cannot resolve $ref, return unchanged
                 return {k: resolve(v) for k, v in obj.items()}
             elif isinstance(obj, list):
@@ -185,15 +291,17 @@ class OCIUtils:
                     key = ref.split("/")[-1]
                     if key in resolving_stack:
                         return key
-                    if key not in defs:
-                        return None
-                    resolving_stack.append(key)
-                    try:
-                        return find(defs[key])
-                    finally:
-                        resolving_stack.pop()
+                    if key in defs:
+                        resolving_stack.append(key)
+                        try:
+                            found = find(defs[key])
+                        finally:
+                            resolving_stack.pop()
+                        if found is not None:
+                            return found
+                # Keywords next to a $ref apply as well, so look through them.
                 for name, value in obj.items():
-                    if name == "$defs":
+                    if name in ("$defs", "$ref"):
                         continue
                     found = find(value)
                     if found is not None:

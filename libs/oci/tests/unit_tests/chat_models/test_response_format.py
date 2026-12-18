@@ -593,3 +593,240 @@ def test_find_recursive_schema_ref() -> None:
         )
         == "A"
     )
+
+
+_REF_WITH_SIBLINGS_SCHEMA = {
+    "title": "Person",
+    "type": "object",
+    "properties": {
+        # A field that references a definition and adds its own constraints.
+        "name": {
+            "$ref": "#/$defs/Name",
+            "description": "The person's name.",
+            "minLength": 3,
+        },
+        "nickname": {"$ref": "#/$defs/Name"},
+    },
+    "required": ["name"],
+    "$defs": {
+        "Name": {"type": "string", "title": "Name", "minLength": 1, "maxLength": 50}
+    },
+}
+
+
+@pytest.mark.requires("oci")
+@pytest.mark.parametrize(
+    "model_id", ["meta.llama-3.3-70b-instruct", "cohere.command-a-03-2025"]
+)
+def test_openai_json_schema_response_format_keeps_ref_siblings(
+    model_id: str,
+) -> None:
+    """Keywords next to a `$ref` apply to the inlined definition.
+
+    `name` requires at least three characters on top of the referenced
+    string definition; inlining must not drop that bound.
+    """
+    from langchain_core.tools import tool
+
+    @tool
+    def get_weather(city: str) -> str:
+        """Get the current weather for a city."""
+        return "sunny"
+
+    llm = ChatOCIGenAI(model_id=model_id, client=MagicMock())
+    bound = llm.bind_tools(
+        [get_weather],
+        response_format={
+            "type": "json_schema",
+            "json_schema": {
+                "name": "Person",
+                "schema": _REF_WITH_SIBLINGS_SCHEMA,
+                "strict": True,
+            },
+        },
+    )
+    response_format = _prepared_response_format(llm, **cast(Any, bound).kwargs)
+
+    schema = (
+        response_format.schema
+        if model_id.startswith("cohere")
+        else response_format.json_schema.schema
+    )
+    assert "$defs" not in schema
+    assert schema["properties"]["name"] == {
+        "type": "string",
+        "title": "Name",
+        "description": "The person's name.",
+        "minLength": 3,
+        "maxLength": 50,
+    }
+    # A plain reference is inlined as before.
+    assert schema["properties"]["nickname"] == {
+        "type": "string",
+        "title": "Name",
+        "minLength": 1,
+        "maxLength": 50,
+    }
+
+
+def test_resolve_schema_refs_merges_ref_siblings() -> None:
+    from langchain_oci.common.utils import OCIUtils
+
+    resolved = OCIUtils.resolve_schema_refs(
+        {
+            "type": "object",
+            "properties": {
+                "code": {
+                    "$ref": "#/$defs/Code",
+                    # Annotations replace the definition's.
+                    "title": "Product code",
+                    "description": "Three to eight characters.",
+                    # Bounds combine into the stricter value.
+                    "minLength": 3,
+                    "maxLength": 8,
+                },
+                "status": {"$ref": "#/$defs/Status", "enum": ["open", "closed"]},
+                "address": {"$ref": "#/$defs/Address", "required": ["city"]},
+                # Siblings are resolved as well.
+                "tags": {"$ref": "#/$defs/Tags", "items": {"$ref": "#/$defs/Code"}},
+            },
+            "$defs": {
+                "Code": {
+                    "type": "string",
+                    "title": "Code",
+                    "description": "A code.",
+                    "minLength": 5,
+                    "maxLength": 20,
+                    "pattern": "^[A-Z]+$",
+                },
+                "Status": {"type": "string", "enum": ["open", "closed", "archived"]},
+                "Address": {
+                    "type": "object",
+                    "properties": {
+                        "country": {"type": "string"},
+                        "city": {"type": "string"},
+                    },
+                    "required": ["country"],
+                },
+                "Tags": {"type": "array", "maxItems": 4},
+            },
+        }
+    )
+
+    assert resolved["properties"]["code"] == {
+        "type": "string",
+        "title": "Product code",
+        "description": "Three to eight characters.",
+        "minLength": 5,
+        "maxLength": 8,
+        "pattern": "^[A-Z]+$",
+    }
+    assert resolved["properties"]["status"]["enum"] == ["open", "closed"]
+    assert resolved["properties"]["address"]["required"] == ["country", "city"]
+    assert resolved["properties"]["tags"] == {
+        "type": "array",
+        "maxItems": 4,
+        "items": {
+            "type": "string",
+            "title": "Code",
+            "description": "A code.",
+            "minLength": 5,
+            "maxLength": 20,
+            "pattern": "^[A-Z]+$",
+        },
+    }
+    assert "$defs" not in resolved
+
+
+def test_resolve_schema_refs_keeps_pydantic_field_description() -> None:
+    """Pydantic puts a field's description next to the `$ref` to its model."""
+    from pydantic import BaseModel, Field
+
+    from langchain_oci.common.utils import OCIUtils
+
+    class Address(BaseModel):
+        """Where someone lives."""
+
+        country: str
+
+    class Person(BaseModel):
+        home: Address = Field(description="The home address.")
+
+    resolved = OCIUtils.resolve_schema_refs(Person.model_json_schema())
+
+    home = resolved["properties"]["home"]
+    assert home["description"] == "The home address."
+    assert home["properties"] == {"country": {"title": "Country", "type": "string"}}
+    assert home["required"] == ["country"]
+
+
+@pytest.mark.parametrize(
+    ("sibling", "definition"),
+    [
+        ({"pattern": "^[a-z]+$"}, {"type": "string", "pattern": "^[A-Z]+$"}),
+        ({"type": "integer"}, {"type": "string"}),
+        ({"enum": ["x"]}, {"type": "string", "enum": ["a", "b"]}),
+        ({"const": 1}, {"const": 2}),
+    ],
+)
+def test_resolve_schema_refs_rejects_conflicting_ref_siblings(
+    sibling: dict, definition: dict
+) -> None:
+    from langchain_oci.common.utils import OCIUtils
+
+    schema = {
+        "type": "object",
+        "properties": {"value": {"$ref": "#/$defs/Value", **sibling}},
+        "$defs": {"Value": definition},
+    }
+    key = next(iter(sibling))
+    with pytest.raises(ValueError, match=f"Schema keyword '{key}'"):
+        OCIUtils.resolve_schema_refs(schema)
+
+
+@pytest.mark.requires("oci")
+def test_openai_json_schema_response_format_rejects_conflicting_ref_siblings() -> None:
+    llm = ChatOCIGenAI(model_id="meta.llama-3.3-70b-instruct", client=MagicMock())
+    with pytest.raises(ValueError, match="Schema keyword 'pattern'"):
+        _prepared_response_format(
+            llm,
+            response_format={
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "Code",
+                    "schema": {
+                        "type": "object",
+                        "properties": {
+                            "code": {"$ref": "#/$defs/Code", "pattern": "^[a-z]+$"}
+                        },
+                        "$defs": {"Code": {"type": "string", "pattern": "^[A-Z]+$"}},
+                    },
+                },
+            },
+        )
+
+
+def test_find_recursive_schema_ref_looks_through_ref_siblings() -> None:
+    from langchain_oci.common.utils import OCIUtils
+
+    assert (
+        OCIUtils.find_recursive_schema_ref(
+            {
+                "type": "object",
+                "properties": {
+                    "children": {
+                        "$ref": "#/$defs/Children",
+                        "items": {"$ref": "#/$defs/Node"},
+                    }
+                },
+                "$defs": {
+                    "Children": {"type": "array"},
+                    "Node": {
+                        "type": "object",
+                        "properties": {"next": {"$ref": "#/$defs/Node"}},
+                    },
+                },
+            }
+        )
+        == "Node"
+    )
