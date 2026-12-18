@@ -30,6 +30,7 @@ from langgraph.store.base import (
     BaseStore,
     GetOp,
     IndexConfig,
+    InvalidNamespaceError,
     Item,
     ListNamespacesOp,
     Op,
@@ -45,9 +46,11 @@ from langgraph.store.base import (
 from typing_extensions import TypedDict
 
 try:
-    from langgraph.store.base import validate_op_namespace
+    from langgraph.store.base import (  # type: ignore[attr-defined,unused-ignore]
+        validate_op_namespace as _upstream_validate_op_namespace,
+    )
 except ImportError:  # langgraph-checkpoint releases that predate the helper
-    validate_op_namespace = None  # type: ignore[assignment]
+    _upstream_validate_op_namespace = None
 
 from langgraph_oracledb.checkpoint.oracle import _internal as _or_internal
 
@@ -358,14 +361,61 @@ def _row_to_search_item(namespace: tuple[str, ...], row: dict) -> SearchItem:
     )
 
 
+def _validate_namespace_labels(namespace: tuple[str, ...]) -> None:
+    """The label checks `BaseStore` applies, for ops that bypassed it."""
+    for label in namespace:
+        if not isinstance(label, str):
+            raise InvalidNamespaceError(
+                f"Invalid namespace label '{label}' found in {namespace}. Namespace"
+                f" labels must be strings, but got {type(label).__name__}."
+            )
+        if "." in label:
+            raise InvalidNamespaceError(
+                f"Invalid namespace label '{label}' found in {namespace}. Namespace"
+                " labels cannot contain periods ('.')."
+            )
+        elif "\x00" in label:
+            raise InvalidNamespaceError(
+                f"Invalid namespace label '{label}' found in {namespace}. Namespace"
+                " labels cannot contain NUL bytes ('\\x00')."
+            )
+        elif not label:
+            raise InvalidNamespaceError(
+                f"Namespace labels cannot be empty strings. Got {label} in {namespace}"
+            )
+
+
+def _validate_op_namespace(op: Op) -> None:
+    """Validate the namespace labels an op carries before the store executes it.
+
+    `BaseStore` methods check labels before batching, but ops passed directly
+    to `batch`/`abatch` skip those methods. `OracleStore` joins labels with
+    periods, so a label such as `"foo.bar"` would otherwise address the
+    namespace `("foo", "bar")`. Same checks as `validate_op_namespace` in
+    `langgraph.store.base`, for the langgraph-checkpoint releases that do not
+    ship it.
+    """
+    if isinstance(op, (GetOp, PutOp)):
+        _validate_namespace_labels(op.namespace)
+    elif isinstance(op, SearchOp):
+        _validate_namespace_labels(op.namespace_prefix)
+    elif isinstance(op, ListNamespacesOp):
+        for condition in op.match_conditions or ():
+            _validate_namespace_labels(condition.path)
+
+
+# The upstream helper when the installed langgraph-checkpoint ships it, else
+# the local copy above; both apply the same checks.
+validate_op_namespace = _upstream_validate_op_namespace or _validate_op_namespace
+
+
 def _group_ops(ops: Iterable[Op]) -> tuple[dict[type, list[tuple[int, Op]]], int]:
     grouped_ops: dict[type, list[tuple[int, Op]]] = defaultdict(list)
     tot = 0
     for idx, op in enumerate(ops):
         # Ops passed straight to batch()/abatch() skip the BaseStore label
         # checks, so a label such as "foo.bar" could address ("foo", "bar").
-        if validate_op_namespace is not None:
-            validate_op_namespace(op)
+        validate_op_namespace(op)
         grouped_ops[type(op)].append((idx, op))
         tot += 1
     return grouped_ops, tot

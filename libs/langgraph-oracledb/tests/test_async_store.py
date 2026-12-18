@@ -368,6 +368,31 @@ async def test_batch_search_ops(store: AsyncOracleStore) -> None:
     assert len(results[1]) == 2  # All results
 
 
+async def test_abatch_rejects_a_dotted_label(store: AsyncOracleStore) -> None:
+    """A dotted label passed to abatch() cannot read a nested namespace."""
+    from langgraph.store.base import InvalidNamespaceError
+
+    root = f"nsdot{uuid4().hex}"
+    await store.aput((root, "foo", "bar"), "item", {"v": 1})
+    try:
+        with pytest.raises(InvalidNamespaceError):
+            await store.abatch([GetOp(namespace=(root, "foo.bar"), key="item")])
+        with pytest.raises(InvalidNamespaceError):
+            await store.abatch(
+                [
+                    SearchOp(
+                        namespace_prefix=(root, "foo.bar"),
+                        filter=None,
+                        limit=10,
+                        offset=0,
+                    )
+                ]
+            )
+        assert await store.aget((root, "foo", "bar"), "item") is not None
+    finally:
+        await store.adelete((root, "foo", "bar"), "item")
+
+
 async def test_namespace_matching_is_label_bounded(store: AsyncOracleStore) -> None:
     """Prefix, suffix and wildcard matching compare whole labels.
 

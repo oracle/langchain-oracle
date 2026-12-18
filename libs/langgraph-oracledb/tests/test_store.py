@@ -293,17 +293,66 @@ def test_namespace_wildcard_condition_compares_whole_labels() -> None:
     assert params == {"m2_1": "bob"}
 
 
-@pytest.mark.skipif(
-    oracle_store_base.validate_op_namespace is None,
-    reason="langgraph-checkpoint predates validate_op_namespace",
+def _op_namespace_validators() -> list:
+    """The upstream validator when the installed langgraph-checkpoint has it,
+    and always the local fallback, so both are exercised."""
+    validators = [pytest.param(oracle_store_base._validate_op_namespace, id="local")]
+    try:
+        from langgraph.store.base import validate_op_namespace
+    except ImportError:
+        pass
+    else:
+        validators.append(pytest.param(validate_op_namespace, id="upstream"))
+    return validators
+
+
+@pytest.mark.parametrize("validator", _op_namespace_validators())
+@pytest.mark.parametrize(
+    "op",
+    [
+        GetOp(namespace=("foo.bar",), key="k"),
+        PutOp(namespace=("foo", "bar.baz"), key="k", value={"v": 1}),
+        SearchOp(namespace_prefix=("foo.bar",), filter=None, limit=1, offset=0),
+        ListNamespacesOp(
+            match_conditions=(MatchCondition("prefix", ("foo.bar",)),),
+            max_depth=None,
+            limit=1,
+            offset=0,
+        ),
+        GetOp(namespace=("foo", ""), key="k"),
+        GetOp(namespace=("foo", "ba\x00r"), key="k"),
+        GetOp(namespace=("foo", 1), key="k"),  # type: ignore[arg-type]
+    ],
+    ids=["get", "put", "search", "list", "empty-label", "nul", "non-str"],
 )
-def test_group_ops_rejects_namespace_labels_containing_the_separator() -> None:
+def test_group_ops_rejects_invalid_namespace_labels(monkeypatch, validator, op):
+    """Ops handed straight to batch() skip the BaseStore label checks; the
+    store repeats them, with a local validator when the installed
+    langgraph-checkpoint does not provide one."""
+    monkeypatch.setattr(oracle_store_base, "validate_op_namespace", validator)
+
     with pytest.raises(InvalidNamespaceError):
-        oracle_store_base._group_ops([GetOp(namespace=("foo.bar",), key="k")])
-    with pytest.raises(InvalidNamespaceError):
-        oracle_store_base._group_ops(
-            [SearchOp(namespace_prefix=("foo.bar",), filter=None, limit=1, offset=0)]
-        )
+        oracle_store_base._group_ops([op])
+
+
+@pytest.mark.parametrize("validator", _op_namespace_validators())
+def test_group_ops_accepts_valid_namespace_labels(monkeypatch, validator):
+    monkeypatch.setattr(oracle_store_base, "validate_op_namespace", validator)
+    ops = [
+        GetOp(namespace=("foo", "bar"), key="k"),
+        SearchOp(namespace_prefix=(), filter=None, limit=1, offset=0),
+        ListNamespacesOp(
+            match_conditions=(MatchCondition("suffix", ("*", "bar")),),
+            max_depth=None,
+            limit=1,
+            offset=0,
+        ),
+    ]
+
+    grouped, total = oracle_store_base._group_ops(ops)
+
+    assert total == 3
+    assert {t.__name__ for t in grouped} == {"GetOp", "SearchOp", "ListNamespacesOp"}
 
 
 class TestStoreSearchSync:
@@ -546,6 +595,28 @@ class TestStoreSearchSync:
         # Cleanup
         for namespace in test_namespaces:
             store.delete(namespace, "dummy")
+
+    def test_batch_rejects_a_dotted_label(self, store) -> None:
+        """A dotted label passed to batch() cannot read a nested namespace."""
+        root = f"nsdot{uuid4().hex}"
+        store.put((root, "foo", "bar"), "item", {"v": 1})
+        try:
+            with pytest.raises(InvalidNamespaceError):
+                store.batch([GetOp(namespace=(root, "foo.bar"), key="item")])
+            with pytest.raises(InvalidNamespaceError):
+                store.batch(
+                    [
+                        SearchOp(
+                            namespace_prefix=(root, "foo.bar"),
+                            filter=None,
+                            limit=10,
+                            offset=0,
+                        )
+                    ]
+                )
+            assert store.get((root, "foo", "bar"), "item") is not None
+        finally:
+            store.delete((root, "foo", "bar"), "item")
 
     def test_namespace_matching_is_label_bounded(self, store) -> None:
         """Prefix, suffix and wildcard matching compare whole labels.
