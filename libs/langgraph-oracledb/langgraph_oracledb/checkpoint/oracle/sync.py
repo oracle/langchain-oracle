@@ -202,11 +202,7 @@ class OracleSaver(BaseOracleSaver):
                 v["checkpoint"] = self._coerce_decimals(v["checkpoint"])
                 v["metadata"] = self._coerce_decimals(v["metadata"])
 
-            where_channels, args_channels = self._search_where_channels_pending_writes(
-                config, use_checkpoint_id=False
-            )
-            cur.execute(self.SELECT_CHANNEL_VALUES_SQL + where_channels, args_channels)
-            res = cur.fetchall()
+            res = self._fetch_channel_values(cur, values)
             channel_values = self._get_channel_values(res, values)
 
             where_writes, args_writes = self._search_where_channels_pending_writes(
@@ -318,14 +314,7 @@ class OracleSaver(BaseOracleSaver):
             value["checkpoint"] = self._coerce_decimals(value["checkpoint"])
             value["metadata"] = self._coerce_decimals(value["metadata"])
 
-            where_channel_values = (
-                "WHERE thread_id = :thread_id AND checkpoint_ns = :checkpoint_ns"
-            )
-            cur.execute(
-                self.SELECT_CHANNEL_VALUES_SQL + where_channel_values,
-                {"thread_id": thread_id, "checkpoint_ns": checkpoint_ns},
-            )
-            res = cur.fetchall()
+            res = self._fetch_channel_values(cur, [value])
             channel_values = self._get_channel_values(res, [value])
 
             where_pending_values = "WHERE thread_id = :thread_id AND checkpoint_ns = :checkpoint_ns AND checkpoint_id = :checkpoint_id"
@@ -534,6 +523,23 @@ class OracleSaver(BaseOracleSaver):
                 [str(thread_id)],
             )
             cur.connection.commit()
+
+    def _fetch_channel_values(
+        self, cur: oracledb.Cursor, values: Sequence[dict[str, Any]]
+    ) -> Sequence[Any]:
+        """Run the blob queries for `values` and return all their rows."""
+        rows: list[Any] = []
+        for sql, args, lob_types in self._channel_values_queries(values):
+            binds: dict[str, Any] = dict(args)
+            for name, lob_type in lob_types.items():
+                # Over the VARCHAR2 bind limit: send the value as a temporary
+                # LOB, the way blob values are written.
+                lob = cur.connection.createlob(lob_type)
+                lob.write(args[name])
+                binds[name] = lob
+            cur.execute(sql, binds)
+            rows.extend(cur.fetchall())
+        return rows
 
     @contextmanager
     def _cursor(self) -> Iterator[oracledb.Cursor]:

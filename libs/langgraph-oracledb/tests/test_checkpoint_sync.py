@@ -12,6 +12,7 @@ from langgraph.checkpoint.base import (
 from langgraph.checkpoint.serde.types import ERROR, INTERRUPT, TASKS
 
 from langgraph_oracledb.checkpoint.oracle import OracleSaver
+from langgraph_oracledb.checkpoint.oracle import base as oracle_base
 from tests._checkpoint_test_utils import (
     generate_checkpoint,
     generate_config,
@@ -786,6 +787,95 @@ def test_get_tuple_parent_config_root_namespace_normalized(saver_name: str) -> N
 
 
 @pytest.mark.parametrize("saver_name", ["base", "pool"])
+def test_get_tuple_fetches_only_referenced_blob_versions(
+    monkeypatch, saver_name: str
+) -> None:
+    """Loading a checkpoint reads its own blob versions, not the thread history."""
+    with _sync_saver(saver_name) as saver:
+        thread_id = str(uuid4())
+        config = generate_config(thread_id)
+        stored = []
+        for step in range(1, 7):
+            values = {"history": b"h" * step, "inline": step}
+            # "stable" is written once and referenced by every later checkpoint.
+            versions = {"history": str(step), "inline": str(step), "stable": "1"}
+            new_versions = {"history": str(step), "inline": str(step)}
+            if step == 1:
+                new_versions["stable"] = "1"
+            values["stable"] = b"stable"
+            checkpoint = generate_checkpoint(
+                channel_values=values, channel_versions=versions
+            )
+            config = saver.put(
+                config, checkpoint, generate_metadata(step=step), new_versions
+            )
+            stored.append(config)
+
+        fetched: list[int] = []
+        original = saver._get_channel_values
+
+        def counting(rows, values):
+            fetched.append(len(rows))
+            return original(rows, values)
+
+        monkeypatch.setattr(saver, "_get_channel_values", counting)
+
+        latest = saver.get_tuple(generate_config(thread_id))
+        assert latest is not None
+        assert latest.checkpoint["channel_values"] == {
+            "history": b"h" * 6,
+            "inline": 6,
+            "stable": b"stable",
+        }
+        # Two blob channels, however long the thread is.
+        assert fetched == [2]
+
+        third = saver.get_tuple(stored[2])
+        assert third is not None
+        assert third.checkpoint["channel_values"]["history"] == b"h" * 3
+        assert third.checkpoint["channel_values"]["stable"] == b"stable"
+        assert fetched == [2, 2]
+
+        listed = list(saver.list(generate_config(thread_id), limit=3))
+        assert [t.checkpoint["channel_values"]["history"] for t in listed] == [
+            b"h" * 6,
+            b"h" * 5,
+            b"h" * 4,
+        ]
+        assert all(
+            t.checkpoint["channel_values"]["stable"] == b"stable" for t in listed
+        )
+        # Three "history" versions plus the shared "stable" blob.
+        assert fetched[-1] == 4
+
+
+@pytest.mark.parametrize("saver_name", ["base", "pool"])
+def test_channel_values_load_when_the_request_is_split(
+    monkeypatch, saver_name: str
+) -> None:
+    monkeypatch.setattr(oracle_base, "_CHANNEL_VERSIONS_BIND_MAX_BYTES", 200)
+    with _sync_saver(saver_name) as saver:
+        values = {f"channel_{i}": f"value-{i}".encode() for i in range(20)}
+        versions = {key: "1" for key in values}
+        checkpoint = generate_checkpoint(
+            channel_values=values, channel_versions=versions
+        )
+        stored = saver.put(generate_config(), checkpoint, generate_metadata(), versions)
+
+        assert (
+            len(
+                saver._channel_values_queries(
+                    [{"thread_id": "t", "checkpoint_ns": " ", "checkpoint": checkpoint}]
+                )
+            )
+            > 1
+        )
+        loaded = saver.get_tuple(stored)
+        assert loaded is not None
+        assert loaded.checkpoint["channel_values"] == values
+
+
+@pytest.mark.parametrize("saver_name", ["base", "pool"])
 def test_get_tuple_pending_writes(saver_name: str) -> None:
     with _sync_saver(saver_name) as saver:
         stored = saver.put(
@@ -1458,3 +1548,90 @@ def test_single_space_task_path_is_rejected(saver_name: str) -> None:
         )
         with pytest.raises(ValueError, match="task_path"):
             saver.put_writes(stored, [("ch", "val")], str(uuid4()), task_path=" ")
+
+
+@pytest.mark.parametrize("saver_name", ["base", "pool"])
+def test_channel_values_load_for_a_key_over_the_bind_limit(saver_name: str) -> None:
+    """One blob key can exceed the 32767-byte VARCHAR2 bind limit once escaped.
+
+    Identifiers of 2000 bytes (the column limit) made of control characters
+    grow sixfold under JSON escaping, so the entry for a single key is sent
+    as a CLOB.
+    """
+    thread_id = "\x01" * 2000
+    checkpoint_ns = "\x03" * 2000
+    channel = "\x02" * 2000
+    with _sync_saver(saver_name) as saver:
+        config = {
+            "configurable": {"thread_id": thread_id, "checkpoint_ns": checkpoint_ns}
+        }
+        values = {channel: b"big key", "small": b"small"}
+        versions = {channel: "1", "small": "1"}
+        checkpoint = generate_checkpoint(
+            channel_values=values, channel_versions=versions
+        )
+        stored = saver.put(config, checkpoint, generate_metadata(), versions)
+
+        queries = saver._channel_values_queries(
+            [
+                {
+                    "thread_id": thread_id,
+                    "checkpoint_ns": checkpoint_ns,
+                    "checkpoint": checkpoint,
+                }
+            ]
+        )
+        assert any(len(args["channel_versions_json"]) > 32767 for _, args, _ in queries)
+        assert any(lob_types for _, _, lob_types in queries)
+
+        loaded = saver.get_tuple(stored)
+        assert loaded is not None
+        assert loaded.checkpoint["channel_values"] == values
+        listed = list(saver.list(config))
+        assert [t.checkpoint["channel_values"] for t in listed] == [values]
+
+
+@pytest.mark.parametrize("saver_name", ["base", "pool"])
+def test_a_subclass_select_channel_values_sql_override_is_queried(
+    saver_name: str,
+) -> None:
+    """A saver that points SELECT_CHANNEL_VALUES_SQL at its own view reads it."""
+
+    class ViewSaver(OracleSaver):
+        SELECT_CHANNEL_VALUES_SQL = """
+    SELECT thread_id, checkpoint_ns, channel, version, type, blob
+    FROM checkpoint_blobs_visible
+"""
+
+    with _sync_saver(saver_name) as saver:
+        with saver._cursor() as cur:
+            cur.execute(
+                "CREATE OR REPLACE VIEW checkpoint_blobs_visible AS "
+                "SELECT * FROM checkpoint_blobs WHERE channel <> 'hidden'"
+            )
+        try:
+            thread_id = str(uuid4())
+            values = {"shown": b"shown", "hidden": b"hidden"}
+            versions = {"shown": "1", "hidden": "1"}
+            checkpoint = generate_checkpoint(
+                channel_values=values, channel_versions=versions
+            )
+            stored = saver.put(
+                generate_config(thread_id), checkpoint, generate_metadata(), versions
+            )
+            # The stock saver reads the table and sees both channels.
+            loaded = saver.get_tuple(stored)
+            assert loaded is not None
+            assert loaded.checkpoint["channel_values"] == values
+
+            view_saver = ViewSaver(saver.conn, serde=saver.serde)
+            loaded = view_saver.get_tuple(stored)
+            assert loaded is not None
+            assert loaded.checkpoint["channel_values"] == {"shown": b"shown"}
+            listed = list(view_saver.list(generate_config(thread_id)))
+            assert [t.checkpoint["channel_values"] for t in listed] == [
+                {"shown": b"shown"}
+            ]
+        finally:
+            with saver._cursor() as cur:
+                cur.execute("DROP VIEW checkpoint_blobs_visible")
