@@ -10,7 +10,7 @@ tools or the response format and the model answered in prose (#386). The
 request must now fail before anything reaches the service.
 """
 
-from typing import Any
+from typing import Any, Literal
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -85,7 +85,9 @@ def test_tool_choice_alone_raises(post: Any) -> None:
 
 
 @pytest.mark.parametrize("method", ["function_calling", "json_schema", "json_mode"])
-def test_with_structured_output_raises(post: Any, method: str) -> None:
+def test_with_structured_output_raises(
+    post: Any, method: Literal["function_calling", "json_schema", "json_mode"]
+) -> None:
     llm = _llm().with_structured_output(GetWeather, method=method)
     with pytest.raises(ValueError, match=MATCH):
         llm.invoke([HumanMessage(content="weather in Rome?")])
