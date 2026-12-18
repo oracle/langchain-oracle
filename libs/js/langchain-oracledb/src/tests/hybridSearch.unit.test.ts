@@ -201,6 +201,15 @@ describe("createHybridIndex DDL", () => {
     [{ orderBy: ["ts"], orderByAsc: true }, 'ORDER BY "TS" ASC'],
     [{ orderBy: ["ts"], orderByAsc: false }, 'ORDER BY "TS" DESC'],
     [
+      { orderBy: ["ts", "priority", "id"], orderByAsc: false },
+      'ORDER BY "TS" DESC,"PRIORITY" DESC,"ID" DESC\n',
+    ],
+    [
+      { orderBy: ["ts", "priority", "id"], orderByAsc: true },
+      'ORDER BY "TS" ASC,"PRIORITY" ASC,"ID" ASC\n',
+    ],
+    [{ orderBy: ["ts", '"Mixed"'] }, 'ORDER BY "TS" ASC,"Mixed" ASC\n'],
+    [
       { filterBy: ['"col1"'], orderBy: ['"ts"'] },
       'FILTER BY "col1"\nORDER BY "ts" ASC',
     ],

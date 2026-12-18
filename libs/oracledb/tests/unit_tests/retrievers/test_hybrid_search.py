@@ -202,6 +202,30 @@ class TestGetHybridIndexDdl:
         )
         assert 'ORDER BY "TS" DESC' in ddl
 
+    @pytest.mark.parametrize(
+        ("order_by_asc", "expected"),
+        [
+            (True, 'ORDER BY "TS" ASC,"PRIORITY" ASC,"ID" ASC '),
+            (False, 'ORDER BY "TS" DESC,"PRIORITY" DESC,"ID" DESC '),
+        ],
+    )
+    def test_order_by_direction_applies_to_every_column(
+        self, order_by_asc: bool, expected: str
+    ) -> None:
+        """Written once after the list, the direction covers the last column only."""
+        pref = self._make_pref()
+        ddl = _get_hybrid_index_ddl(
+            pref,
+            '"IDX"',
+            {"order_by": ["ts", "priority", "id"], "order_by_asc": order_by_asc},
+        )
+        assert expected in ddl
+
+    def test_order_by_defaults_to_ascending_for_every_column(self) -> None:
+        pref = self._make_pref()
+        ddl = _get_hybrid_index_ddl(pref, '"IDX"', {"order_by": ["ts", '"Mixed"']})
+        assert 'ORDER BY "TS" ASC,"Mixed" ASC ' in ddl
+
     def test_explicitly_quoted_filter_and_order_by_preserve_case(self):
         pref = self._make_pref()
         ddl = _get_hybrid_index_ddl(
