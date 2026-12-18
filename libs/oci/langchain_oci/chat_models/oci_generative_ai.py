@@ -198,7 +198,15 @@ class ChatOCIGenAI(ChatOCIGenAIAsyncMixin, BaseChatModel, OCIGenAIBase):
     )
 
     use_responses_api: bool = False
-    """Whether to use the Responses API instead of the Chat API."""
+    """Whether to use the Responses API instead of the Chat API.
+
+    This transport sends a text-only request to ``/v1/responses``: bound
+    tools, ``tool_choice`` and ``response_format`` are not forwarded, so
+    ``bind_tools`` and ``with_structured_output`` raise a ``ValueError``
+    before any request is sent instead of letting the model answer in
+    prose. Use :class:`ChatOCIOpenAI` for tools and structured output on
+    the Responses API, or leave this ``False`` for the Chat API.
+    """
 
     stream_usage: bool = True
     """Whether streamed responses report token usage.
@@ -321,6 +329,9 @@ class ChatOCIGenAI(ChatOCIGenAIAsyncMixin, BaseChatModel, OCIGenAIBase):
                 "Could not import oci python package. "
                 "Please make sure you have the oci package installed."
             ) from ex
+
+        if self.use_responses_api:
+            self._reject_responses_api_unsupported_options(kwargs)
 
         if "tool_choice" in kwargs:
             processed_tool_choice = self._provider.process_tool_choice(
@@ -754,6 +765,36 @@ class ChatOCIGenAI(ChatOCIGenAIAsyncMixin, BaseChatModel, OCIGenAIBase):
 
             signer = oci.signer.Signer.from_config(client_kwargs["config"])
         return signer
+
+    # Request options the text-only Responses API transport cannot forward.
+    _RESPONSES_API_UNSUPPORTED_OPTIONS = ("tools", "tool_choice", "response_format")
+
+    def _reject_responses_api_unsupported_options(self, kwargs: Dict[str, Any]) -> None:
+        """Fail fast when a request needs tools or structured output.
+
+        ``_call_responses_api`` builds a text-only payload, so a request that
+        carries ``tools``, ``tool_choice`` or ``response_format`` would be
+        sent without them and the model would answer in prose. Raising here
+        covers ``bind_tools`` and ``with_structured_output`` on invoke,
+        stream and their async variants, before anything reaches the
+        service.
+        """
+        requested = {**(self.model_kwargs or {}), **kwargs}
+        unsupported = [
+            name
+            for name in self._RESPONSES_API_UNSUPPORTED_OPTIONS
+            if requested.get(name) is not None
+        ]
+        if not unsupported:
+            return
+        raise ValueError(
+            "ChatOCIGenAI(use_responses_api=True) sends a text-only request to "
+            "/v1/responses and does not forward "
+            + ", ".join(unsupported)
+            + ", so tools and structured output would be silently dropped. Use "
+            "ChatOCIOpenAI for tools and structured output on the Responses "
+            "API, or ChatOCIGenAI(use_responses_api=False) for the Chat API."
+        )
 
     def _call_responses_api(self, request_details: Any, stream: bool = False) -> Any:
         """Call OCI Responses REST API endpoint (/v1/responses) directly via HTTP.
