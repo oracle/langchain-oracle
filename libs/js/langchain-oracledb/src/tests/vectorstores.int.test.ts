@@ -47,11 +47,11 @@ function formatTableNameForMetadata(tableName: string): string {
 
 async function getVectorColumnMetadata(
   connection: oracledb.Connection,
-  tableName: string,
+  tableName: string
 ): Promise<VectorColumnMetadata> {
   const normalized = formatTableNameForMetadata(tableName);
   const candidates = Array.from(
-    new Set([normalized, normalized.toUpperCase()]),
+    new Set([normalized, normalized.toUpperCase()])
   );
 
   let ddlResult: oracledb.Result<unknown> | undefined;
@@ -67,7 +67,7 @@ async function getVectorColumnMetadata(
           fetchInfo: {
             DDL: { type: oracledb.STRING },
           },
-        },
+        }
       );
       lastError = undefined;
       break;
@@ -80,15 +80,17 @@ async function getVectorColumnMetadata(
     throw lastError ?? new Error("Unable to fetch table metadata.");
   }
 
-  const ddlRow = ddlResult.rows?.[0] as { DDL?: string; ddl?: string } | undefined;
+  const ddlRow = ddlResult.rows?.[0] as
+    | { DDL?: string; ddl?: string }
+    | undefined;
   const ddlText = ddlRow?.DDL ?? ddlRow?.ddl ?? "";
   const match = ddlText.match(/"?(?:EMBEDDING)"?\s+VECTOR\(([^)]+)\)/i);
   if (!match) {
-    throw new Error(`Unable to parse vector definition from DDL: ${normalized}`);
+    throw new Error(
+      `Unable to parse vector definition from DDL: ${normalized}`
+    );
   }
-  const parts = match[1]
-    .split(",")
-    .map((part) => part.trim().toUpperCase());
+  const parts = match[1].split(",").map((part) => part.trim().toUpperCase());
 
   const [lengthPart, formatPart = "FLOAT32", storagePart = "DENSE"] = parts;
   const parsedLength =
@@ -101,7 +103,10 @@ async function getVectorColumnMetadata(
   };
 }
 
-function unpackBinaryVector(buffer: ArrayLike<number>, dimension: number): number[] {
+function unpackBinaryVector(
+  buffer: ArrayLike<number>,
+  dimension: number
+): number[] {
   const bytes = Uint8Array.from(buffer);
   const values = new Array<number>(dimension).fill(0);
   for (let i = 0; i < dimension; i += 1) {
@@ -142,6 +147,40 @@ describe("OracleVectorStore", () => {
     };
   });
 
+  async function createStoreWithDocuments({
+    count,
+    useProvidedIds = true,
+  }: {
+    count: number;
+    useProvidedIds?: boolean;
+  }) {
+    const store = new OracleVS(embedder, dbConfig);
+    await store.initialize();
+
+    const documents = Array.from(
+      { length: count },
+      (_, index) =>
+        new Document({
+          pageContent: `Document ${index}`,
+          metadata: { index },
+        })
+    );
+
+    const ids = await store.addDocuments(
+      documents,
+      useProvidedIds
+        ? { ids: documents.map((_, index) => `external-${index}`) }
+        : undefined
+    );
+
+    if (!ids) {
+      throw new Error("Expected addDocuments to return IDs");
+    }
+
+    expect(ids).toHaveLength(count);
+    return { store, documents, ids };
+  }
+
   test("createIndex builds HNSW vector index with custom parameters", async () => {
     const hnswTable = `${tableName}_hnsw_idx`;
     await dropTablePurge(connection as oracledb.Connection, hnswTable);
@@ -173,7 +212,8 @@ describe("OracleVectorStore", () => {
       }
 
       if (creationError) {
-        const message = (creationError as Error).message ?? String(creationError);
+        const message =
+          (creationError as Error).message ?? String(creationError);
         expect(message).toMatch(/ORA-51962/);
         return;
       }
@@ -181,15 +221,16 @@ describe("OracleVectorStore", () => {
       const indexResult = await localConnection.execute(
         `SELECT index_name FROM user_indexes WHERE table_name = :tableName AND index_name = :indexName`,
         {
-          tableName: hnswTable.toUpperCase(),
-          indexName: "HNSW_VECTOR_IDX",
+          tableName: hnswTable,
+          indexName: "hnsw_vector_idx",
         },
-        { outFormat: oracledb.OUT_FORMAT_OBJECT },
+        { outFormat: oracledb.OUT_FORMAT_OBJECT }
       );
-      const indexRow =
-        indexResult.rows?.[0] as { INDEX_NAME?: string; index_name?: string } | undefined;
+      const indexRow = indexResult.rows?.[0] as
+        | { INDEX_NAME?: string; index_name?: string }
+        | undefined;
       const indexName = indexRow?.INDEX_NAME ?? indexRow?.index_name;
-      expect(indexName?.toUpperCase()).toBe("HNSW_VECTOR_IDX");
+      expect(indexName).toBe("hnsw_vector_idx");
     } finally {
       await dropTablePurge(connection as oracledb.Connection, hnswTable);
       await localConnection?.close();
@@ -238,22 +279,19 @@ describe("OracleVectorStore", () => {
     expect(pool.connectionsInUse).toBe(baselineConnectionsInUse);
   });
 
-  test(
-    "returns provider pool connections from public getConnection and retConnection",
-    async () => {
-      const baselineConnectionsInUse = pool.connectionsInUse;
-      const providerPoolStore = new OracleVS(embedder, {
-        ...dbConfig,
-        client: async () => pool,
-      });
+  test("returns provider pool connections from public getConnection and retConnection", async () => {
+    const baselineConnectionsInUse = pool.connectionsInUse;
+    const providerPoolStore = new OracleVS(embedder, {
+      ...dbConfig,
+      client: async () => pool,
+    });
 
-      const providerConnection = await providerPoolStore.getConnection();
-      expect(pool.connectionsInUse).toBe(baselineConnectionsInUse + 1);
+    const providerConnection = await providerPoolStore.getConnection();
+    expect(pool.connectionsInUse).toBe(baselineConnectionsInUse + 1);
 
-      await providerPoolStore.retConnection(providerConnection);
-      expect(pool.connectionsInUse).toBe(baselineConnectionsInUse);
-    },
-  );
+    await providerPoolStore.retConnection(providerConnection);
+    expect(pool.connectionsInUse).toBe(baselineConnectionsInUse);
+  });
 
   test("Test vectorstore fromDocuments", async () => {
     let connection: oracledb.Connection | undefined;
@@ -307,7 +345,7 @@ describe("OracleVectorStore", () => {
       const queryEmbedding = await embedder.embedQuery("custom doc one");
       const matches = await oraclevs.similaritySearchVectorWithScore(
         queryEmbedding,
-        1,
+        1
       );
       expect(matches).toHaveLength(1);
       const [match] = matches[0];
@@ -316,10 +354,11 @@ describe("OracleVectorStore", () => {
       const rows = await connection.execute(
         `SELECT external_id FROM ${oraclevs.tableName}`,
         [],
-        { outFormat: oracledb.OUT_FORMAT_ARRAY },
+        { outFormat: oracledb.OUT_FORMAT_ARRAY }
       );
       const insertedIds =
-        rows.rows?.map((row) => (Array.isArray(row) ? row[0] : undefined)) ?? [];
+        rows.rows?.map((row) => (Array.isArray(row) ? row[0] : undefined)) ??
+        [];
       expect(new Set(insertedIds)).toEqual(new Set(ids));
     } finally {
       await connection?.close();
@@ -422,9 +461,8 @@ describe("OracleVectorStore", () => {
       expect(rowAfterFailedInsert?.TEXT ?? rowAfterFailedInsert?.text).toBe(
         "Original content"
       );
-      const metadataAfterFailedInsert = (
-        rowAfterFailedInsert?.METADATA ?? rowAfterFailedInsert?.metadata
-      ) as Metadata | undefined;
+      const metadataAfterFailedInsert = (rowAfterFailedInsert?.METADATA ??
+        rowAfterFailedInsert?.metadata) as Metadata | undefined;
       expect(metadataAfterFailedInsert?.version).toBe(1);
 
       await oraclevs.addDocuments(
@@ -460,7 +498,7 @@ describe("OracleVectorStore", () => {
       writeFileSync(
         filePath,
         "Oracle loader document content to validate id round-tripping.",
-        "utf8",
+        "utf8"
       );
 
       let loaderConnection: oracledb.Connection | undefined;
@@ -468,7 +506,9 @@ describe("OracleVectorStore", () => {
 
       try {
         loaderConnection = await pool.getConnection();
-        const loader = new OracleDocLoader(loaderConnection, { file: filePath });
+        const loader = new OracleDocLoader(loaderConnection, {
+          file: filePath,
+        });
         docs = await loader.load();
         expect(docs.length).toBeGreaterThan(0);
       } finally {
@@ -494,7 +534,7 @@ describe("OracleVectorStore", () => {
               ...doc.metadata,
               version: index + 2,
             },
-          }),
+          })
       );
 
       const upsertIds = await oraclevs.addDocuments(updatedDocs, {
@@ -513,15 +553,21 @@ describe("OracleVectorStore", () => {
           .map((_, index) => `:${index + 1}`)
           .join(", ");
         const selectSql = `SELECT external_id, text, id FROM "${tableName}" WHERE external_id IN (${placeholders}) ORDER BY external_id`;
-        const selectResult = await verificationConnection.execute(selectSql, storedIdsList, {
-          outFormat: oracledb.OUT_FORMAT_OBJECT,
-          fetchInfo: {
-            TEXT: { type: oracledb.STRING },
-            ID: { type: oracledb.BUFFER },
-          },
-        });
+        const selectResult = await verificationConnection.execute(
+          selectSql,
+          storedIdsList,
+          {
+            outFormat: oracledb.OUT_FORMAT_OBJECT,
+            fetchInfo: {
+              TEXT: { type: oracledb.STRING },
+              ID: { type: oracledb.BUFFER },
+            },
+          }
+        );
 
-        const rows = (selectResult.rows ?? []) as Array<Record<string, unknown>>;
+        const rows = (selectResult.rows ?? []) as Array<
+          Record<string, unknown>
+        >;
         expect(rows.length).toBe(docs.length);
 
         const internalIds: Buffer[] = [];
@@ -540,7 +586,7 @@ describe("OracleVectorStore", () => {
 
         const countResult = await verificationConnection.execute(
           `SELECT COUNT(*) FROM "${tableName}" WHERE external_id IN (${placeholders})`,
-          storedIdsList,
+          storedIdsList
         );
         const remaining = Array.isArray(countResult.rows)
           ? (countResult.rows[0] as unknown[])[0]
@@ -566,13 +612,13 @@ describe("OracleVectorStore", () => {
     await expect(
       oraclevs.addDocuments(docs, {
         ids: ["duplicate-external-id", "duplicate-external-id"],
-      }),
+      })
     ).rejects.toThrow(/unique constraint|ORA-00001|unexpected error/i);
 
     const connection = await pool.getConnection();
     try {
       const countResult = await connection.execute(
-        `SELECT COUNT(*) FROM "${tableName}"`,
+        `SELECT COUNT(*) FROM "${tableName}"`
       );
       const remaining = Array.isArray(countResult.rows)
         ? (countResult.rows[0] as unknown[])[0]
@@ -591,7 +637,9 @@ describe("OracleVectorStore", () => {
       pageContent: "valid payload",
       metadata: { idx: 1 },
     });
-    const cyclicMetadata: Record<string, unknown> & { self?: unknown } = { idx: 2 };
+    const cyclicMetadata: Record<string, unknown> & { self?: unknown } = {
+      idx: 2,
+    };
     cyclicMetadata.self = cyclicMetadata;
     const invalidDoc = new Document({
       pageContent: "invalid payload",
@@ -601,7 +649,7 @@ describe("OracleVectorStore", () => {
     await expect(
       oraclevs.addDocuments([validDoc, invalidDoc], {
         ids: ["rollback-no-upsert-1", "rollback-no-upsert-2"],
-      }),
+      })
     ).rejects.toThrow(/circular structure|unexpected error/i);
 
     const connection = await pool.getConnection();
@@ -609,7 +657,7 @@ describe("OracleVectorStore", () => {
       const countResult = await connection.execute(
         `SELECT COUNT(*) AS TOTAL FROM "${tableName}"`,
         [],
-        { outFormat: oracledb.OUT_FORMAT_OBJECT },
+        { outFormat: oracledb.OUT_FORMAT_OBJECT }
       );
       const row = countResult.rows?.[0] as
         | { TOTAL?: number; total?: number; "COUNT(*)"?: number }
@@ -629,7 +677,9 @@ describe("OracleVectorStore", () => {
       pageContent: "valid payload",
       metadata: { idx: 1 },
     });
-    const cyclicMetadata: Record<string, unknown> & { self?: unknown } = { idx: 2 };
+    const cyclicMetadata: Record<string, unknown> & { self?: unknown } = {
+      idx: 2,
+    };
     cyclicMetadata.self = cyclicMetadata;
     const invalidDoc = new Document({
       pageContent: "invalid payload",
@@ -640,7 +690,7 @@ describe("OracleVectorStore", () => {
       oraclevs.addDocuments([validDoc, invalidDoc], {
         ids: ["rollback-upsert-1", "rollback-upsert-2"],
         mutateOnDuplicate: true,
-      }),
+      })
     ).rejects.toThrow(/circular structure|unexpected error/i);
 
     const connection = await pool.getConnection();
@@ -648,7 +698,7 @@ describe("OracleVectorStore", () => {
       const countResult = await connection.execute(
         `SELECT COUNT(*) AS TOTAL FROM "${tableName}"`,
         [],
-        { outFormat: oracledb.OUT_FORMAT_OBJECT },
+        { outFormat: oracledb.OUT_FORMAT_OBJECT }
       );
       const row = countResult.rows?.[0] as
         | { TOTAL?: number; total?: number; "COUNT(*)"?: number }
@@ -662,14 +712,15 @@ describe("OracleVectorStore", () => {
 
   test("initialize applies table description and column annotations", async () => {
     const annotatedTable = `${tableName}_meta`;
-    const computedDimensions = (await embedder.embedQuery(dbConfig.query)).length;
+    const computedDimensions = (await embedder.embedQuery(dbConfig.query))
+      .length;
     const annotatedConfig: OracleDBVSArgs = {
       ...dbConfig,
       tableName: annotatedTable,
       description: "Integration test table description",
       annotations: {
         external_id: "External identifier for documents",
-        metadata: "JSON metadata payload"
+        metadata: "JSON metadata payload",
       },
       vectorType: VectorType.SPARSE,
       format: VectorElementFormat.FLOAT64,
@@ -716,7 +767,10 @@ describe("OracleVectorStore", () => {
       const metadataComment = await fetchColumnComment("METADATA");
       expect(metadataComment).toBe("JSON metadata payload");
 
-      const meta = await getVectorColumnMetadata(metaConnection, annotatedTable);
+      const meta = await getVectorColumnMetadata(
+        metaConnection,
+        annotatedTable
+      );
       expect(meta.vectorDimensions).toBe(computedDimensions);
       expect((meta.vectorFormat ?? "").toUpperCase()).toBe("FLOAT64");
       expect((meta.vectorType ?? "").toUpperCase()).toBe("SPARSE");
@@ -724,10 +778,7 @@ describe("OracleVectorStore", () => {
       if (metaConnection) {
         await metaConnection.close();
       }
-      await dropTablePurge(
-        connection as oracledb.Connection,
-        annotatedTable
-      );
+      await dropTablePurge(connection as oracledb.Connection, annotatedTable);
     }
   });
 
@@ -744,14 +795,20 @@ describe("OracleVectorStore", () => {
     let metaConnection: oracledb.Connection | undefined;
     try {
       metaConnection = await pool.getConnection();
-      const meta = await getVectorColumnMetadata(metaConnection, defaultVectorTable);
+      const meta = await getVectorColumnMetadata(
+        metaConnection,
+        defaultVectorTable
+      );
       const expectedDim = defaultStore.embeddingDimension ?? 0;
       expect(meta.vectorDimensions).toBe(expectedDim);
       expect((meta.vectorFormat ?? "").toUpperCase()).toBe("FLOAT32");
       expect((meta.vectorType ?? "").toUpperCase()).toBe("DENSE");
     } finally {
       await metaConnection?.close();
-      await dropTablePurge(connection as oracledb.Connection, defaultVectorTable);
+      await dropTablePurge(
+        connection as oracledb.Connection,
+        defaultVectorTable
+      );
     }
   });
 
@@ -835,7 +892,7 @@ describe("OracleVectorStore", () => {
           metadata: {},
         }),
       ],
-      { ids: ["binary-1"] },
+      { ids: ["binary-1"] }
     );
 
     let metaConnection: oracledb.Connection | undefined;
@@ -843,7 +900,7 @@ describe("OracleVectorStore", () => {
       metaConnection = await pool.getConnection();
       const result = await metaConnection.execute(
         `SELECT embedding FROM ${binaryStore.tableName} WHERE external_id = :id`,
-        ["binary-1"],
+        ["binary-1"]
       );
       const row = result.rows?.[0] as unknown[] | undefined;
       const stored = row?.[0];
@@ -854,7 +911,7 @@ describe("OracleVectorStore", () => {
         ? new Uint8Array(
             (stored as ArrayBufferView).buffer,
             (stored as ArrayBufferView).byteOffset,
-            (stored as ArrayBufferView).byteLength,
+            (stored as ArrayBufferView).byteLength
           )
         : Uint8Array.from(stored as number[]);
       const unpacked = unpackBinaryVector(rawBytes, dimension);
@@ -890,7 +947,7 @@ describe("OracleVectorStore", () => {
           metadata: {},
         }),
       ],
-      { ids: ["sparse-1"] },
+      { ids: ["sparse-1"] }
     );
 
     let metaConnection: oracledb.Connection | undefined;
@@ -898,7 +955,7 @@ describe("OracleVectorStore", () => {
       metaConnection = await pool.getConnection();
       const result = await metaConnection.execute(
         `SELECT embedding FROM ${sparseStore.tableName} WHERE external_id = :id`,
-        ["sparse-1"],
+        ["sparse-1"]
       );
       const row = result.rows?.[0] as unknown[] | undefined;
       const stored = row?.[0] as oracledb.SparseVector;
@@ -943,7 +1000,7 @@ describe("OracleVectorStore", () => {
           metadata: {},
         }),
       ],
-      { ids: ["int8-1"] },
+      { ids: ["int8-1"] }
     );
 
     try {
@@ -982,16 +1039,24 @@ describe("OracleVectorStore", () => {
       const result = await metaConnection.execute(
         `SELECT external_id, metadata FROM ${store.tableName}`,
         [],
-        { outFormat: oracledb.OUT_FORMAT_OBJECT },
+        { outFormat: oracledb.OUT_FORMAT_OBJECT }
       );
       const row =
         (result.rows?.[0] as
-          | { EXTERNAL_ID?: string; external_id?: string; METADATA?: Metadata; metadata?: Metadata }
+          | {
+              EXTERNAL_ID?: string;
+              external_id?: string;
+              METADATA?: Metadata;
+              metadata?: Metadata;
+            }
           | undefined) ?? {};
       const persistedId = row.EXTERNAL_ID ?? row.external_id;
       const persistedMetadata = row.METADATA ?? row.metadata;
       expect(persistedId).toBe(docId);
-      expect(persistedMetadata).toMatchObject({ id: docId, note: "stored from metadata" });
+      expect(persistedMetadata).toMatchObject({
+        id: docId,
+        note: "stored from metadata",
+      });
     } finally {
       await metaConnection?.close();
       await dropTablePurge(connection as oracledb.Connection, metadataIdTable);
@@ -1018,16 +1083,18 @@ describe("OracleVectorStore", () => {
       const sampleVector = await embedder.embedQuery("quoted table test");
       await quotedStore.addVectors(
         [sampleVector],
-        [new Document({ pageContent: "quoted table test", metadata: {} })],
+        [new Document({ pageContent: "quoted table test", metadata: {} })]
       );
 
       metaConnection = await pool.getConnection();
       const countResult = await metaConnection.execute(
         `SELECT COUNT(*) AS CNT FROM ${quotedTable}`,
         [],
-        { outFormat: oracledb.OUT_FORMAT_OBJECT },
+        { outFormat: oracledb.OUT_FORMAT_OBJECT }
       );
-      const row = countResult.rows?.[0] as { CNT?: number; cnt?: number } | undefined;
+      const row = countResult.rows?.[0] as
+        | { CNT?: number; cnt?: number }
+        | undefined;
       const rowCount = row?.CNT ?? row?.cnt ?? 0;
       expect(rowCount).toBe(1);
     } finally {
@@ -1081,7 +1148,10 @@ describe("OracleVectorStore", () => {
       ).rejects.toThrow(/Sparse vector type requires a vector format/i);
     } finally {
       await localConnection?.close();
-      await dropTablePurge(connection as oracledb.Connection, vectorTypeOnlyTable);
+      await dropTablePurge(
+        connection as oracledb.Connection,
+        vectorTypeOnlyTable
+      );
     }
   });
 
@@ -1095,11 +1165,17 @@ describe("OracleVectorStore", () => {
         vectorType: "nonsense" as unknown as VectorType,
       });
 
-      const meta = await getVectorColumnMetadata(localConnection, fallbackTypeTable);
+      const meta = await getVectorColumnMetadata(
+        localConnection,
+        fallbackTypeTable
+      );
       expect((meta.vectorType ?? "").toUpperCase()).toBe("DENSE");
     } finally {
       await localConnection?.close();
-      await dropTablePurge(connection as oracledb.Connection, fallbackTypeTable);
+      await dropTablePurge(
+        connection as oracledb.Connection,
+        fallbackTypeTable
+      );
     }
   });
 
@@ -1113,12 +1189,18 @@ describe("OracleVectorStore", () => {
         format: "float128" as unknown as VectorElementFormat,
       });
 
-      const meta = await getVectorColumnMetadata(localConnection, fallbackFormatTable);
+      const meta = await getVectorColumnMetadata(
+        localConnection,
+        fallbackFormatTable
+      );
       expect((meta.vectorFormat ?? "").toUpperCase()).toBe("FLOAT32");
       expect((meta.vectorType ?? "").toUpperCase()).toBe("DENSE");
     } finally {
       await localConnection?.close();
-      await dropTablePurge(connection as oracledb.Connection, fallbackFormatTable);
+      await dropTablePurge(
+        connection as oracledb.Connection,
+        fallbackFormatTable
+      );
     }
   });
 
@@ -1132,7 +1214,10 @@ describe("OracleVectorStore", () => {
         format: VectorElementFormat.FLOAT64,
       });
 
-      const meta = await getVectorColumnMetadata(localConnection, explicitTable);
+      const meta = await getVectorColumnMetadata(
+        localConnection,
+        explicitTable
+      );
       expect(meta.vectorDimensions).toBe(96);
       expect((meta.vectorFormat ?? "").toUpperCase()).toBe("FLOAT64");
       expect((meta.vectorType ?? "").toUpperCase()).toBe("DENSE");
@@ -1505,7 +1590,10 @@ describe("OracleVectorStore", () => {
       expect(planText).toContain("VECTOR$embeddings_idx");
       expect(planText).toMatch(/TABLE ACCESS BY USER ROWID/i);
       expect(planText).toMatch(
-        new RegExp(normalizedTableName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i")
+        new RegExp(
+          normalizedTableName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"),
+          "i"
+        )
       );
     } finally {
       await connection?.execute(
@@ -1709,13 +1797,15 @@ describe("OracleVectorStore", () => {
 
     await oraclevs.addDocuments(documents);
 
-    const customQuery = await embedder.embedQuery("urban development in smart cities");
+    const customQuery = await embedder.embedQuery(
+      "urban development in smart cities"
+    );
     const mmrResults = await oraclevs.maxMarginalRelevanceSearchByVector(
       customQuery,
       {
         k: 2,
         fetchK: 3,
-      },
+      }
     );
 
     expect(mmrResults).toHaveLength(2);
@@ -1723,47 +1813,164 @@ describe("OracleVectorStore", () => {
     expect(topics).toContain("cities");
   });
 
-  test("Delete document by id", async () => {
-    let connection: oracledb.Connection | undefined;
-
-    const documents = [
-      { pageContent: "Hello", metadata: { a: 1 } },
-      { pageContent: "Bye", metadata: { a: 2 } },
-      { pageContent: "FIFO", metadata: { a: 3 } },
-    ];
-
-    try {
-      connection = await pool.getConnection();
-      const oraclevs = new OracleVS(embedder, dbConfig);
-      await oraclevs.initialize();
-      await oraclevs.addDocuments(documents);
-
-      const getIds = async (): Promise<Buffer[]> => {
-        const res = await connection!.execute(`SELECT id FROM "${tableName}"`);
-        return (res.rows ?? []).map((row: unknown) => {
-          if (
-            !Array.isArray(row) ||
-            row.length === 0 ||
-            !Buffer.isBuffer(row[0])
-          ) {
-            throw new Error(`Unexpected row format: ${JSON.stringify(row)}`);
-          }
-          return row[0];
-        });
-      };
-
-      const [id1, id2, idKeep] = await getIds();
-      await oraclevs.delete({ ids: [id1, id2] });
-
-      const idsAfterDelete = await getIds();
-      expect(idsAfterDelete).toHaveLength(1);
-      expect(idsAfterDelete).toContainEqual(idKeep);
-      expect(idsAfterDelete).not.toContainEqual(id1);
-      expect(idsAfterDelete).not.toContainEqual(id2);
-    } finally {
-      await connection?.close();
+  test("getByIds returns documents for IDs returned by addDocuments", async () => {
+    const { store, documents, ids } = await createStoreWithDocuments({
+      count: 3,
+      useProvidedIds: false,
+    });
+    const results = await store.getByIds([ids[2], ids[0]]);
+    expect(results).toHaveLength(2);
+    for (const index of [0, 2]) {
+      expect(results).toContainEqual(
+        new Document({ ...documents[index], id: ids[index] })
+      );
     }
   });
+
+  test("getByIds returns documents for user-supplied IDs", async () => {
+    // createStoreWithDocuments supplies IDs named external-0, external-1, ...
+    const { store, documents, ids } = await createStoreWithDocuments({
+      count: 3,
+    });
+    const results = await store.getByIds([ids[2], ids[0]]);
+    expect(results).toHaveLength(2);
+    for (const index of [0, 2]) {
+      expect(results).toContainEqual(
+        new Document({ ...documents[index], id: ids[index] })
+      );
+    }
+  });
+
+  test("getByIds returns an empty array for nonexistent IDs", async () => {
+    const { store } = await createStoreWithDocuments({ count: 3 });
+    expect(await store.getByIds(["missing"])).toEqual([]);
+  });
+
+  test("getByIds returns only existing documents", async () => {
+    const { store, documents, ids } = await createStoreWithDocuments({
+      count: 3,
+    });
+    expect(await store.getByIds([ids[1], "missing"])).toEqual([
+      new Document({ ...documents[1], id: ids[1] }),
+    ]);
+  });
+
+  test("getByIds handles duplicate IDs", async () => {
+    const { store, documents, ids } = await createStoreWithDocuments({
+      count: 3,
+    });
+    expect(await store.getByIds([ids[1], ids[1]])).toEqual([
+      new Document({ ...documents[1], id: ids[1] }),
+    ]);
+  });
+
+  test("getByIds retrieves more than 1,000 documents", async () => {
+    const { store, documents, ids } = await createStoreWithDocuments({
+      count: 1001,
+    });
+    const results = await store.getByIds(ids);
+    expect(results).toHaveLength(ids.length);
+    // getByIds does not guarantee result order, so we sort both ID arrays
+    // before comparing
+    expect(results.map((document) => document.id).sort()).toEqual(
+      [...ids].sort()
+    );
+
+    const documentsById = new Map(
+      ids.map((id, index) => [id, documents[index]])
+    );
+
+    for (const result of results) {
+      const expected = documentsById.get(result.id!);
+
+      expect(result.pageContent).toBe(expected!.pageContent);
+      expect(result.metadata).toEqual(expected!.metadata);
+    }
+  });
+
+  test("delete removes documents by external string IDs", async () => {
+    const { store, ids } = await createStoreWithDocuments({ count: 3 });
+    await store.delete({ ids: [ids[0], ids[1]] });
+    const result = await connection!.execute<[string]>(
+      `SELECT external_id FROM "${tableName}"`,
+      [],
+      { outFormat: oracledb.OUT_FORMAT_ARRAY }
+    );
+    expect((result.rows ?? []).map(([id]) => id)).toEqual([ids[2]]);
+  });
+
+  test("delete preserves Buffer ID behavior", async () => {
+    const { store } = await createStoreWithDocuments({ count: 3 });
+    const result = await connection!.execute<[Buffer]>(
+      `SELECT id FROM "${tableName}"`,
+      [],
+      { outFormat: oracledb.OUT_FORMAT_ARRAY }
+    );
+
+    const [id1, id2, idToKeep] = (result.rows ?? []).map(([id]) => id);
+
+    await store.delete({ ids: [id1, id2] });
+
+    const remaining = await connection!.execute<[Buffer]>(
+      `SELECT id FROM "${tableName}"`,
+      [],
+      { outFormat: oracledb.OUT_FORMAT_ARRAY }
+    );
+
+    expect(remaining.rows).toHaveLength(1);
+    expect((remaining.rows ?? []).map(([id]) => id)).toEqual([idToKeep]);
+  });
+
+  test("delete rejects invalid IDs without deleting rows", async () => {
+    const { store, ids } = await createStoreWithDocuments({ count: 3 });
+    for (const invalidId of [42, null, undefined, {}, true]) {
+      await expect(
+        store.delete({
+          ids: [ids[0], invalidId, ids[1]] as unknown as string[],
+        })
+      ).rejects.toThrow(/IDs must be either all strings or all Buffers/);
+      const result = await connection!.execute<[string]>(
+        `SELECT external_id FROM "${tableName}"`,
+        [],
+        { outFormat: oracledb.OUT_FORMAT_ARRAY }
+      );
+      expect((result.rows ?? []).map(([id]) => id).sort()).toEqual(
+        [...ids].sort()
+      );
+    }
+  });
+
+  test("delete handles more than 1,000 IDs", async () => {
+    const { store, ids } = await createStoreWithDocuments({ count: 1002 });
+    await store.delete({ ids: ids.slice(0, 1001) });
+    const result = await connection!.execute<[string]>(
+      `SELECT external_id FROM "${tableName}"`,
+      [],
+      { outFormat: oracledb.OUT_FORMAT_ARRAY }
+    );
+    expect((result.rows ?? []).map(([id]) => id).sort()).toEqual([ids[1001]]);
+  });
+
+  test("delete ignores nonexistent IDs", async () => {
+    const { store, documents } = await createStoreWithDocuments({
+      count: 3,
+    });
+    await store.delete({ ids: ["missing"] });
+    const result = await connection!.execute<[number]>(
+      `SELECT COUNT(*) FROM "${tableName}"`
+    );
+    expect(result.rows?.[0]?.[0]).toBe(documents.length);
+  });
+
+  test("deleteAll removes all documents", async () => {
+    const { store } = await createStoreWithDocuments({ count: 3 });
+    await store.delete({ deleteAll: true });
+    const result = await connection!.execute<[number]>(
+      `SELECT COUNT(*) FROM "${tableName}"`
+    );
+    expect(result.rows?.[0]?.[0]).toBe(0);
+  });
+
   test("buildVectorColumnDefinition uses embedding dimension when no override provided", async () => {
     const fallbackTable = `${tableName}_fallback_dim`;
     await dropTablePurge(connection as oracledb.Connection, fallbackTable);
@@ -1787,5 +1994,4 @@ describe("OracleVectorStore", () => {
       await dropTablePurge(connection as oracledb.Connection, fallbackTable);
     }
   });
-
 });

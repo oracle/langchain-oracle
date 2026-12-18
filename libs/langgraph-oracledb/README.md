@@ -155,8 +155,9 @@ saver do:
 - Lists match by containment, order-insensitive: `{"tags": ["b"]}` matches
   `{"tags": ["a", "b"]}`; `[]` matches any array.
 - Keys are literal member names at every depth, so `{"a.b": 1}` addresses a
-  member named `a.b`, not a nested `a` -> `b` path. Keys may only contain
-  letters, digits, underscores and dots.
+  member named `a.b`, not a nested `a` -> `b` path. Top-level keys may only
+  contain letters, digits, underscores and dots; nested keys may be any
+  string.
 
 > **Behaviour change (this release):** earlier versions compared booleans and
 > numbers by their string form and treated `None` as "key absent or null" and

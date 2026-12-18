@@ -285,6 +285,36 @@ class BaseOracleSaver(BaseCheckpointSaver[str]):
                 f"to prevent JSON path injection vulnerabilities."
             )
 
+    @staticmethod
+    def _quote_json_path_member(name: Any) -> str:
+        """Render a member name as a quoted step of an Oracle JSON path.
+
+        Nested filter keys are literal JSON member names, so any string is
+        allowed (``display-name``, ``a b``, ``it's``). The name is written as
+        a quoted step with ``"`` and ``\\`` escaped and control characters as
+        ``\\uXXXX``, which keeps it a single step whatever it contains, and
+        the single quote is doubled because the path is itself embedded in a
+        SQL string literal. The name therefore cannot end the step, the path
+        or the literal.
+        """
+        if not isinstance(name, str):
+            raise ValueError(
+                f"Metadata filter keys must be strings, got {type(name).__name__}."
+            )
+        escaped = []
+        for char in name:
+            if char == '"':
+                escaped.append('\\"')
+            elif char == "\\":
+                escaped.append("\\\\")
+            elif ord(char) < 0x20:
+                escaped.append(f"\\u{ord(char):04x}")
+            elif char == "'":
+                escaped.append("''")
+            else:
+                escaped.append(char)
+        return '"' + "".join(escaped) + '"'
+
     def _migrate_pending_sends(
         self,
         pending_sends: list[tuple[str, bytes]],
@@ -323,7 +353,7 @@ class BaseOracleSaver(BaseCheckpointSaver[str]):
         checkpoint_ns: str,
         values: dict[str, Any],
         versions: ChannelVersions,
-    ) -> list[tuple[str, str, str, str, str, bytes | None]]:
+    ) -> list[dict[str, Any]]:
         """Prepare blob data for database storage."""
 
         if not versions:
@@ -367,15 +397,15 @@ class BaseOracleSaver(BaseCheckpointSaver[str]):
         task_id: str,
         task_path: str,
         writes: Sequence[tuple[str, Any]],
-    ) -> list[tuple[str, str, str, str, str, int, str, str, bytes]]:
-        result = []
+    ) -> list[dict[str, Any]]:
+        result: list[dict[str, Any]] = []
         for idx, (channel, value) in enumerate(writes):
             # Always serialize the value, even if it's None
             type_str, blob_data = self.serde.dumps_typed(value)
 
             # Ensure blob is never None
             if blob_data is None:
-                blob_data = b""
+                blob_data = b""  # type: ignore[unreachable]  # defensive: serde may return None
 
             result.append(
                 {
@@ -392,7 +422,7 @@ class BaseOracleSaver(BaseCheckpointSaver[str]):
             )
         return result
 
-    def get_next_version(self, current: str | None, channel: None) -> str:
+    def get_next_version(self, current: str | int | None, channel: None) -> str:
         if current is None:
             current_v = 0
         elif isinstance(current, int):
@@ -466,6 +496,8 @@ class BaseOracleSaver(BaseCheckpointSaver[str]):
             # Lists also use containment (issue #296): the stored value must be
             # an array containing every filter element, regardless of order or
             # duplicates, with dict/array elements matched recursively.
+            # Every dict level requires an object at its path, and None
+            # matches an explicit JSON null only, never a missing member.
             filter_conditions = []
             param_counter = 0
 
@@ -491,7 +523,32 @@ class BaseOracleSaver(BaseCheckpointSaver[str]):
                 matching the LangGraph.js Oracle saver and PostgresSaver rather
                 than being reinterpreted as a nested ``a`` -> ``b`` path.
                 """
-                return "$" + "".join(f'."{segment}"' for segment in segments)
+                return "$" + "".join(
+                    f".{self._quote_json_path_member(segment)}" for segment in segments
+                )
+
+            def _member_subject(segments: tuple[str, ...]) -> str:
+                """Render ``segments`` as a member of the root filter item ``@``.
+
+                ``("user", "a.b")`` becomes ``@."user"."a.b"``, the subject form
+                the LangGraph.js Oracle saver uses inside ``$?(...)``.
+                """
+                return "@" + "".join(
+                    f".{self._quote_json_path_member(segment)}" for segment in segments
+                )
+
+            def _add_root_predicate(
+                predicate: str, passing: list[str] | None = None
+            ) -> None:
+                """Append a JSON-path filter evaluated against the whole document.
+
+                Only our own literals and quoted member names reach the path
+                text; string and numeric values arrive through ``passing``.
+                """
+                passing_sql = f" PASSING {', '.join(passing)}" if passing else ""
+                filter_conditions.append(
+                    f"JSON_EXISTS(metadata, '$?({predicate})'{passing_sql})"
+                )
 
             def _is_object_predicate(subject: str) -> str:
                 return " && ".join(
@@ -539,31 +596,33 @@ class BaseOracleSaver(BaseCheckpointSaver[str]):
                     predicates.append(_is_object_predicate(subject))
                     for sub_key, sub_value in value.items():
                         # SECURITY: member names become part of the JSON path
-                        # expression; validate exactly like top-level keys.
-                        self._validate_json_path_key(sub_key)
+                        # expression. They are literal names, so they are
+                        # written as quoted, escaped steps rather than
+                        # restricted to a character set.
+                        member = self._quote_json_path_member(sub_key)
                         predicates.append(
                             _element_predicate(
-                                f'{subject}."{sub_key}"', sub_value, passing
+                                f"{subject}.{member}", sub_value, passing
                             )
                         )
                     return " && ".join(predicates)
                 raise ValueError(
-                    "Metadata filter list elements must be JSON values, got "
+                    "Metadata filter values must be JSON values, got "
                     f"{type(value).__name__}."
                 )
 
             def _add_leaf_condition(segments: tuple[str, ...], value: Any) -> None:
                 """Append a containment predicate for one JSON path and leaf value.
 
-                Every leaf is matched with the same type-checked JSON-path
-                predicate the list-element path uses, so a filter value only
-                matches a stored value of the same JSON type: ``True`` matches
-                the JSON boolean ``true`` but not the string ``"true"``,
-                ``None`` matches an explicit JSON ``null`` but not an absent
-                key, ``5`` matches the number ``5`` but not the string ``"5"``,
-                and ``{}`` matches any object but no scalar. This mirrors
-                PostgresSaver's ``metadata @> filter`` and the LangGraph.js
-                Oracle saver.
+                Every leaf, top-level or nested, is matched with the same
+                type-checked JSON-path predicate the list-element path uses,
+                so a filter value only matches a stored value of the same JSON
+                type: ``True`` matches the JSON boolean ``true`` but not the
+                string ``"true"``, ``None`` matches an explicit JSON ``null``
+                but not an absent key and ``5`` matches the number ``5`` but
+                not the string ``"5"``. Dict levels, including ``{}``, are
+                guarded by ``_expand_filter``. This mirrors PostgresSaver's
+                ``metadata @> filter`` and the LangGraph.js Oracle saver.
                 """
                 path = _json_path(segments)
                 if isinstance(value, list):
@@ -583,26 +642,30 @@ class BaseOracleSaver(BaseCheckpointSaver[str]):
                             f"'{path}[*]?({predicate})'{passing_sql})"
                         )
                     return
-                passing = []
-                predicate = _element_predicate("@", value, passing)
-                passing_sql = f" PASSING {', '.join(passing)}" if passing else ""
-                filter_conditions.append(
-                    f"JSON_EXISTS(metadata, '{path}?({predicate})'{passing_sql})"
+                leaf_passing: list[str] = []
+                _add_root_predicate(
+                    _element_predicate(_member_subject(segments), value, leaf_passing),
+                    leaf_passing,
                 )
 
             def _expand_filter(segments: tuple[str, ...], value: Any) -> None:
                 """Flatten dict filters into per-path containment predicates."""
                 if isinstance(value, dict):
-                    if not value:
-                        # {} is contained in any object at this path, and only
-                        # in an object: scalars and arrays do not match.
-                        _add_leaf_condition(segments, value)
-                        return
+                    # Every dict level requires an object at its path: the
+                    # member exists and is not an array, string, number,
+                    # boolean or null. This is the guard the LangGraph.js
+                    # Oracle saver emits for each object, and it stops Oracle's
+                    # lax mode from unwrapping an array-valued parent so that
+                    # {"user": {"x": 1}} cannot match {"user": [{"x": 1}]}.
+                    # For {} the guard is the whole predicate.
+                    _add_root_predicate(
+                        _element_predicate(_member_subject(segments), {}, [])
+                    )
                     for sub_key, sub_value in value.items():
                         # SECURITY: nested keys become part of the JSON path
-                        # expression, so validate them exactly like top-level
-                        # keys to prevent JSON path injection attacks
-                        self._validate_json_path_key(sub_key)
+                        # expression. They are literal member names, written
+                        # as quoted, escaped steps by _json_path and
+                        # _member_subject, so any string is safe here.
                         _expand_filter((*segments, sub_key), sub_value)
                     return
                 _add_leaf_condition(segments, value)
@@ -626,7 +689,7 @@ class BaseOracleSaver(BaseCheckpointSaver[str]):
         )
 
     def _get_channel_values(self, all_channel_values, all_values):
-        channel_values_dict = {}
+        channel_values_dict: dict[tuple[Any, Any], dict[tuple[Any, Any], Any]] = {}
 
         for (
             thread_id,
@@ -644,7 +707,7 @@ class BaseOracleSaver(BaseCheckpointSaver[str]):
                 blob,
             )
 
-        channel_values = []
+        channel_values: list[list[Any] | None] = []
 
         # For all checkpoints filtered
         for v in all_values:
@@ -659,8 +722,12 @@ class BaseOracleSaver(BaseCheckpointSaver[str]):
             _values_dict = channel_values_dict.get((thread_id, checkpoint_ns), {})
 
             for channel, version in _values_dict:
+                # Versions are stored as VARCHAR in checkpoint_blobs but kept in
+                # their native JSON type in checkpoints.channel_versions. Savers
+                # that assign numeric versions (LangGraph.js's default) would
+                # otherwise never match their own blobs, so compare as text.
                 if (channel in channel_versions) and (
-                    channel_versions[channel] == version
+                    str(channel_versions[channel]) == str(version)
                 ):
                     checkpoint_channel_values.append(_values_dict[(channel, version)])
 
@@ -672,7 +739,7 @@ class BaseOracleSaver(BaseCheckpointSaver[str]):
         return channel_values
 
     def _get_pending_writes(self, res, values):
-        pending_writes_dict = {}
+        pending_writes_dict: dict[Any, Any] = {}
 
         for (
             thread_id,
