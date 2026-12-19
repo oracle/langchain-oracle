@@ -15,3 +15,4 @@ export * from "./vectorstores.js";
 export * from "./chatMessageHistories.js";
 export * from "./cache.js";
 export * from "./hybridSearch.js";
+export * from "./textSearch.js";

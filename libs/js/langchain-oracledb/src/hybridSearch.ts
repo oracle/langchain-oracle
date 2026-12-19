@@ -14,6 +14,7 @@ import {
   type Client,
   indexExist,
   quoteIdentifier,
+  quoteIdentifierList,
   withConnection,
 } from "./utils.js";
 
@@ -62,7 +63,7 @@ function getPreferenceParams(store: OracleVS, params: Params): Params {
     if (!isDeepStrictEqual(result.embedder_spec, embeddingParams)) {
       throwError(
         ErrorCode.VALIDATION_INVALID_INPUT,
-        "embedder_spec must exactly match OracleEmbeddings.params"
+        "embedder_spec must exactly match OracleEmbeddings.pref"
       );
     }
   } else if (embeddingParams.provider === "database") {
@@ -83,7 +84,7 @@ function getPreferenceParams(store: OracleVS, params: Params): Params {
     }
     result.model = embeddingParams.model;
   } else {
-    result.embedder_spec = embeddingParams;
+    result.embedder_spec = structuredClone(embeddingParams);
   }
 
   return result;
@@ -237,38 +238,6 @@ export type CreateHybridIndexOptions = HybridIndexParams &
     | { vectorizerPreference: OracleVectorizerPreference; vectorStore?: never }
   );
 
-function quoteIdentifierList(values: string[], name: string): string {
-  if (!Array.isArray(values) || values.some((v) => typeof v !== "string")) {
-    throwError(
-      ErrorCode.VALIDATION_INVALID_INPUT,
-      `${name} must contain only column names`
-    );
-  }
-
-  const baseIdentifier = "[A-Za-z][A-Za-z0-9_$#]*";
-  const columnName = `(?:"${baseIdentifier}"|${baseIdentifier})`;
-  const reg = new RegExp(`^${columnName}(?:\\.${columnName})*$`);
-
-  return values
-    .map((value) => {
-      const identifier = value.trim();
-      if (!reg.test(identifier)) {
-        throwError(
-          ErrorCode.VALIDATION_INVALID_IDENTIFIER,
-          `${name}: ${value}`
-        );
-      }
-
-      return identifier
-        .split(".")
-        .map((part) =>
-          part.startsWith('"') ? part : `"${part.toUpperCase()}"`
-        )
-        .join(".");
-    })
-    .join(",");
-}
-
 /** Build the CREATE HYBRID VECTOR INDEX DDL statement */
 function hybridIndexDDL(
   store: OracleVS,
@@ -298,10 +267,13 @@ function hybridIndexDDL(
       );
     }
 
-    if (typeof value !== "string" && typeof value !== "number") {
+    if (
+      (typeof value !== "string" && typeof value !== "number") ||
+      (typeof value === "number" && !Number.isFinite(value))
+    ) {
       throwError(
         ErrorCode.VALIDATION_INVALID_INPUT,
-        "Invalid index parameter value"
+        "Index parameter values must be strings or finite numbers"
       );
     }
 
@@ -425,7 +397,15 @@ export async function createHybridIndex(
       }
 
       if (ownsPreference) {
-        await executeDropPreference(connection, preference);
+        try {
+          await executeDropPreference(connection, preference);
+        } catch (cleanupError) {
+          throw new AggregateError(
+            [cleanupError],
+            `Hybrid index ${indexName} was created successfully, ` +
+              `but cleanup of temporary preference ${preference} failed.`
+          );
+        }
       }
     });
   } catch (error) {
@@ -481,7 +461,10 @@ function validateSearchParams(
 
   for (const section of ["vector", "text"] as const) {
     const nested = objectParams(params[section], section);
-    const invalidKeys = section === "vector" ? ["contains"] : ["search_vector"];
+    const invalidKeys =
+      section === "vector"
+        ? ["contains", "json_textcontains"]
+        : ["search_vector", "json_textcontains"];
     for (const key of invalidKeys) {
       if (key in nested)
         throwError(
@@ -534,9 +517,20 @@ function validateSearchParams(
 
   const searchVector = vector?.search_vector;
 
-  if (
+  if (Array.isArray(searchVector)) {
+    if (
+      searchVector.length === 0 ||
+      !Array.from(searchVector).every(
+        (value) => typeof value === "number" && Number.isFinite(value)
+      )
+    ) {
+      throwError(
+        ErrorCode.VALIDATION_INVALID_INPUT,
+        "vector.search_vector must be a nonempty array of finite numbers"
+      );
+    }
+  } else if (
     searchVector !== undefined &&
-    !Array.isArray(searchVector) &&
     (typeof searchVector !== "string" || !searchVector.trim())
   ) {
     throwError(
@@ -598,6 +592,13 @@ export class OracleHybridSearchRetriever extends BaseRetriever {
     super(config ?? {});
     if (config == null) {
       throwError(ErrorCode.VALIDATION_MISSING_REQUIRED_PARAMETER, "config");
+    }
+
+    if (config.vectorStore == null) {
+      throwError(
+        ErrorCode.VALIDATION_MISSING_REQUIRED_PARAMETER,
+        "vectorStore"
+      );
     }
 
     this.vectorStore = config.vectorStore;
@@ -751,6 +752,19 @@ export class OracleHybridSearchRetriever extends BaseRetriever {
       return await withConnection(
         this.vectorStore.client,
         async (connection) => {
+          if (
+            !(await indexExist(
+              connection,
+              this.idxName,
+              quoteIdentifier(this.vectorStore.tableName)
+            ))
+          ) {
+            throwError(
+              ErrorCode.VALIDATION_INVALID_INPUT,
+              `Index ${this.idxName} was not found on vector store table ${this.vectorStore.tableName} in the specified schema.`
+            );
+          }
+
           const result = await connection.execute<
             [
               string | null,
@@ -759,18 +773,16 @@ export class OracleHybridSearchRetriever extends BaseRetriever {
               number | null,
               number | null,
               number | null,
-              string | null,
               string | null
             ]
           >(
             `SELECT 
             document.external_id, 
-            document.text AS text, 
+            COALESCE(hit.chunk_text, document.text) AS text, 
             document.metadata, 
             hit.score, 
             hit.text_score, 
             hit.vector_score,
-            hit.chunk_text,
             hit.chunk_id
            FROM JSON_TABLE(
              DBMS_HYBRID_VECTOR.SEARCH(JSON(:search_params)), 
@@ -793,7 +805,6 @@ export class OracleHybridSearchRetriever extends BaseRetriever {
               outFormat: oracledb.OUT_FORMAT_ARRAY,
               fetchInfo: {
                 TEXT: { type: oracledb.STRING },
-                CHUNK_TEXT: { type: oracledb.STRING },
               },
             }
           );
@@ -806,7 +817,6 @@ export class OracleHybridSearchRetriever extends BaseRetriever {
               score,
               textScore,
               vectorScore,
-              chunkText,
               chunkId,
             ]) => {
               const metadata = {
@@ -829,7 +839,7 @@ export class OracleHybridSearchRetriever extends BaseRetriever {
 
               return new Document({
                 id: id ?? undefined,
-                pageContent: (returnChunks ? chunkText ?? text : text) ?? "",
+                pageContent: text ?? "",
                 metadata,
               });
             }

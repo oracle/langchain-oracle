@@ -64,6 +64,44 @@ export function quoteIdentifier(identifier: string) {
   return quotedParts.join(".");
 }
 
+export function quoteSqlIdentifier(
+  name: string,
+  fieldName: string,
+  allowQualified = false
+): string {
+  if (typeof name !== "string") {
+    throwError(
+      ErrorCode.VALIDATION_INVALID_INPUT,
+      `${fieldName} must be a string.`
+    );
+  }
+
+  const value = name.trim();
+  const parts = value.match(/"[^"\0]+"|[A-Za-z][A-Za-z0-9_$#]*/gu) ?? [];
+  if (
+    parts.length === 0 ||
+    parts.length > (allowQualified ? 2 : 1) ||
+    parts.join(".") !== value
+  ) {
+    throwError(ErrorCode.VALIDATION_INVALID_IDENTIFIER, name);
+  }
+
+  return parts
+    .map((part) => (part.startsWith('"') ? part : `"${part.toUpperCase()}"`))
+    .join(".");
+}
+
+export function quoteIdentifierList(values: string[], name: string): string {
+  if (!Array.isArray(values) || values.some((v) => typeof v !== "string")) {
+    throwError(
+      ErrorCode.VALIDATION_INVALID_INPUT,
+      `${name} must contain only column names`
+    );
+  }
+
+  return values.map((value) => quoteSqlIdentifier(value, name, true)).join(",");
+}
+
 function identifierParts(name: string): { owner: string | null; name: string } {
   const parts = Array.from(name.matchAll(/"([^"]+)"/g), (match) => match[1]);
   if (parts.length < 1 || parts.length > 2) {
